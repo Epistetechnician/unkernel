@@ -57,6 +57,7 @@
 // are over the whole #app.
 // A press on the bar never moves the keyboard focus (the terminal keeps it).
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { ambientAudio, useAmbientAudio } from "../ambientAudio.ts";
 import { windowDetail } from "../appwindows.ts";
 import { fmtFps, fmtPct, fmtRateShort, fmtSizeShort } from "../format.ts";
 import { KW } from "../kw.ts";
@@ -69,9 +70,30 @@ import { dockHides, useWm, type WmWindow } from "../wm.ts";
 import { BootSlot } from "./BootIndicator.tsx";
 import { ControlCenter, ResourcesPopover, type CcClose } from "./ControlCenter.tsx";
 import { GPU_STATE, VK_STATE, vkTrouble, type ResKey } from "./Glance.tsx";
-import { ControlIcon, CpuIcon, DiskIcon, ErrIcon, GpuIcon, Mark, MetaIcon, NetIcon, RamIcon } from "./icons.tsx";
+import { ControlIcon, CpuIcon, DiskIcon, ErrIcon, GpuIcon, Mark, MetaIcon, NetIcon, PauseIcon, PlayIcon, RamIcon } from "./icons.tsx";
 import { KeyHint, withKey } from "./KeyHint.tsx";
 import { Menu, type MenuClose, type MenuEntry } from "./Menu.tsx";
+
+/** Ambient music toolbar widget (#tb-audio): sits beside the system meters so music carried from shaan4d.xyz can be paused or resumed with one click without stealing terminal focus. */
+function AudioControl() {
+	const { status, source } = useAmbientAudio();
+	const active = status === "playing" || status === "loading";
+	const title = status === "playing"
+		? `Ambient music (${source === "yt" ? "track" : "synth"}) — click to pause`
+		: status === "loading"
+			? "Ambient music — syncing… (click to pause)"
+			: status === "blocked"
+				? "Ambient music ready — click to resume"
+				: "Ambient music paused — click to play";
+	const label = active ? "Pause ambient music" : status === "blocked" ? "Resume ambient music" : "Play ambient music";
+	return (
+		<button id="tb-audio" type="button" title={title} aria-label={label} aria-pressed={active} data-audio={status}
+			className="tb-btn tb-audio" onMouseDown={(e) => e.preventDefault()} onClick={ambientAudio.toggle}>
+			<span className="tb-audio-eq" aria-hidden="true"><i /><i /><i /></span>
+			{active ? <PauseIcon size={10} /> : <PlayIcon size={10} />}
+		</button>
+	);
+}
 
 /** A status icon: muted until hovered or pressed; a press keeps the focus where it is. `cmd`: its command (its key shows while the prefix is armed). */
 function BarButton({ id, title, label, cmd, on, tone, onClick, className = "", children }: {
@@ -326,6 +348,7 @@ export function TopBar() {
 						<ErrIcon size={14} />{errors > 0 && <span className="font-mono text-[12px]">{errors}</span>}
 					</BarButton>
 				)}
+				<AudioControl />
 				<ResButton res="cpu" open={pop?.view === "res" && pop.res === "cpu"} title={cpuText} label={cpuText} tone={tone(cpu)} onToggle={toggleRes}>
 					<CpuIcon size={14} /><Bars values={[cpu]} />
 				</ResButton>

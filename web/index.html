@@ -223,60 +223,160 @@
 <noscript><div class="fixed inset-0 z-50 grid place-items-center bg-bg p-6 text-center"><div class="max-w-[420px]"><h1 class="mb-1.5 text-lg font-semibold">JavaScript is required</h1><p class="text-[13.5px] text-muted">This page boots a Linux kernel compiled to WebAssembly, which needs JavaScript. Enable it for this site and reload.</p></div></div></noscript>
 
 <script type="module" src="/src/main.tsx"></script>
-<canvas id="shaan-ascii-veil" aria-hidden="true" style="position:fixed;inset:0;z-index:99999;width:100vw;height:100vh;pointer-events:none;background:#141414;transition:opacity 0.55s ease-out"></canvas>
+<canvas id="shaan-ascii-veil" aria-hidden="true" style="position:fixed;inset:0;z-index:99999;width:100vw;height:100vh;pointer-events:none;background:#141414;transition:opacity 0.42s ease-out"></canvas>
 <script>
 (() => {
 	const c = document.getElementById("shaan-ascii-veil");
 	if (!c || window.matchMedia("(prefers-reduced-motion: reduce)").matches) { c?.remove(); return; }
 	const ctx = c.getContext("2d");
 	if (!ctx) { c.remove(); return; }
-	const chars = " .:-=+*#%@";
+	const qs = new URLSearchParams(location.search);
+	const fromPortal = qs.get("portal") === "1";
+	const audioSync = qs.get("audio") === "1";
+	const chars = " .·:-=+*#%@";
+	const LUT_N = 128;
+	const goldLut = new Array(LUT_N);
+	const steelLut = new Array(LUT_N);
+	const whiteLut = new Array(LUT_N);
+	for (let i = 0; i < LUT_N; i++) {
+		const a = (i / (LUT_N - 1)).toFixed(3);
+		goldLut[i] = `rgba(223,208,178,${a})`;
+		steelLut[i] = `rgba(91,138,166,${a})`;
+		whiteLut[i] = `rgba(245,238,220,${a})`;
+	}
 	const t0 = performance.now();
+	const minHold = fromPortal ? 0.58 : 0.42;
+	const maxHold = fromPortal ? 1.85 : 1.5;
+	const clearMs = fromPortal ? 980 : 760;
 	let bootedAt = 0;
-	const cell = 12;
-	let w = 0, h = 0, cols = 0, rows = 0;
+	const cell = 13;
+	let w = 0, h = 0, dpr = 1, cols = 0, rows = 0;
 	const resize = () => {
-		w = c.width = window.innerWidth;
-		h = c.height = window.innerHeight;
+		dpr = Math.min(window.devicePixelRatio || 1, 2);
+		w = window.innerWidth;
+		h = window.innerHeight;
+		c.width = Math.ceil(w * dpr);
+		c.height = Math.ceil(h * dpr);
+		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 		cols = Math.ceil(w / cell);
 		rows = Math.ceil(h / cell);
 	};
 	resize();
 	window.addEventListener("resize", resize);
+	const easeOutCubic = (x) => 1 - Math.pow(1 - x, 3);
+	const easeInOutQuart = (x) => x < 0.5 ? 8 * x * x * x * x : 1 - Math.pow(-2 * x + 2, 4) / 2;
 	const tick = (now) => {
 		const elapsed = (now - t0) / 1000;
 		const app = document.getElementById("app");
-		if (!bootedAt && ((app && !app.hasAttribute("data-blank") && elapsed > 0.7) || elapsed > 2.2)) {
+		if (!bootedAt && ((app && !app.hasAttribute("data-blank") && elapsed > minHold) || elapsed > maxHold)) {
 			bootedAt = now;
 		}
-		const dissolve = bootedAt ? Math.min(1, (now - bootedAt) / 900) : 0;
-		ctx.fillStyle = `rgba(20, 20, 20, ${1 - dissolve * 0.92})`;
+		const rawDissolve = bootedAt ? Math.min(1, (now - bootedAt) / clearMs) : 0;
+		const dissolve = easeInOutQuart(rawDissolve);
 		ctx.clearRect(0, 0, w, h);
-		ctx.fillRect(0, 0, w, h);
-		ctx.font = `600 ${cell}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-		ctx.textBaseline = "top";
-		const cx = cols * 0.5, cy = rows * 0.48;
+
+		const cx = cols * 0.5, cy = rows * 0.46;
+		const cxPx = cx * cell, cyPx = cy * cell;
 		const maxR = Math.hypot(cx, cy);
-		const clearR = dissolve * maxR * 1.25;
+		const maxRPx = Math.hypot(w, h) * 0.68;
+		const clearR = dissolve * maxR * 1.18;
+		const clearRPx = clearR * cell;
+
+		// Obsidian backdrop that radially opens into crystal clarity inside the wavefront.
+		if (dissolve <= 0.001) {
+			ctx.fillStyle = "#141414";
+			ctx.fillRect(0, 0, w, h);
+		} else {
+			const veilGrad = ctx.createRadialGradient(
+				cxPx, cyPx, Math.max(0, clearRPx - 36),
+				cxPx, cyPx, Math.max(clearRPx + 110, maxRPx * 0.42)
+			);
+			const outerAlpha = Math.max(0, 1 - rawDissolve * 0.94);
+			veilGrad.addColorStop(0, "rgba(20,20,20,0)");
+			veilGrad.addColorStop(0.55, `rgba(20,20,20,${(outerAlpha * 0.86).toFixed(3)})`);
+			veilGrad.addColorStop(1, `rgba(20,20,20,${outerAlpha.toFixed(3)})`);
+			ctx.fillStyle = veilGrad;
+			ctx.fillRect(0, 0, w, h);
+		}
+
+		// Portal emergence bloom: mirrors shaan4d.xyz's collapsing photon ring, now expanding outward.
+		const emerge = fromPortal ? easeOutCubic(Math.min(1, elapsed / 0.52)) : 1;
+		const ringRPx = bootedAt ? clearRPx : (fromPortal ? (18 + emerge * Math.min(w, h) * 0.16) : Math.min(w, h) * 0.12);
+		const ringAlpha = (1 - rawDissolve) * (bootedAt ? 0.52 : (0.34 + 0.18 * Math.sin(elapsed * 5)));
+		if (ringAlpha > 0.01) {
+			const halo = ctx.createRadialGradient(cxPx, cyPx, Math.max(0, ringRPx - 28), cxPx, cyPx, ringRPx + 48);
+			halo.addColorStop(0, "rgba(223,208,178,0)");
+			halo.addColorStop(0.45, `rgba(223,208,178,${(ringAlpha * 0.45).toFixed(3)})`);
+			halo.addColorStop(0.7, `rgba(91,138,166,${(ringAlpha * 0.25).toFixed(3)})`);
+			halo.addColorStop(1, "rgba(20,20,20,0)");
+			ctx.fillStyle = halo;
+			ctx.fillRect(0, 0, w, h);
+		}
+
+		ctx.font = `600 ${cell - 1}px "Geist Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace`;
+		ctx.textBaseline = "top";
+
+		const bandWidth = 5.5;
+		const fadeOut = 1 - rawDissolve * 0.92;
+		const twistSpeed = fromPortal ? 2.55 : 2.1;
+
 		for (let y = 0; y < rows; y++) {
+			const dy = y - cy;
+			const py = y * cell;
 			for (let x = 0; x < cols; x++) {
-				const dx = x - cx, dy = y - cy;
+				const dx = x - cx;
 				const r = Math.hypot(dx, dy);
-				if (r < clearR) continue;
-				const ang = Math.atan2(dy, dx) + elapsed * 2.4 - r * 0.08;
-				const v = 0.5 + 0.5 * Math.sin(r * 0.28 - elapsed * 5.2 + Math.cos(ang * 3) * 1.4);
+				if (r < clearR - 1.2) continue;
+
+				const distToEdge = r - clearR;
+				const onWavefront = bootedAt && distToEdge >= -1.2 && distToEdge < bandWidth;
+				const ang = Math.atan2(dy, dx) + elapsed * twistSpeed - r * 0.085;
+				const spiral = 0.5 + 0.5 * Math.sin(r * 0.27 - elapsed * 5.4 + Math.cos(ang * 3) * 1.45);
+				const v = onWavefront
+					? Math.min(0.999, 0.55 + (1 - Math.max(0, distToEdge) / bandWidth) * 0.45 + spiral * 0.25)
+					: spiral * (0.38 + emerge * 0.62);
+
 				const idx = Math.min(chars.length - 1, Math.floor(v * chars.length));
-				const ch = chars[idx];
-				if (ch === " ") continue;
-				const alpha = Math.max(0, (1 - dissolve) * (0.25 + v * 0.75));
-				ctx.fillStyle = v > 0.62 ? `rgba(223,208,178,${alpha.toFixed(2)})` : `rgba(91,138,166,${(alpha * 0.75).toFixed(2)})`;
-				ctx.fillText(ch, x * cell, y * cell);
+				if (idx <= 0) continue;
+
+				let alpha = fadeOut * (0.2 + v * 0.78);
+				if (onWavefront) {
+					alpha = Math.min(1, (1 - rawDissolve * 0.55) * (0.55 + (1 - Math.abs(distToEdge) / bandWidth) * 0.45));
+				}
+				const lutIdx = Math.max(0, Math.min(LUT_N - 1, (alpha * (LUT_N - 1)) | 0));
+				if (lutIdx <= 1) continue;
+
+				ctx.fillStyle = onWavefront && v > 0.82
+					? whiteLut[lutIdx]
+					: v > 0.58 ? goldLut[lutIdx] : steelLut[lutIdx];
+				ctx.fillText(chars[idx], x * cell, py);
 			}
 		}
-		if (dissolve >= 1) {
+
+		// Minimal frontier boot telemetry at singularity core, dissolving as the aperture opens.
+		const hudAlpha = Math.max(0, (1 - rawDissolve * 2.4) * Math.min(1, elapsed * 4.2));
+		if (hudAlpha > 0.01) {
+			ctx.save();
+			ctx.textAlign = "center";
+			ctx.textBaseline = "middle";
+			ctx.font = `500 11px "Geist Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace`;
+			ctx.fillStyle = `rgba(223,208,178,${(hudAlpha * 0.88).toFixed(3)})`;
+			const primary = fromPortal
+				? (bootedAt ? "SHAANOS // HORIZON CLEARED" : "SHAANOS // CROSSING EVENT HORIZON")
+				: (bootedAt ? "SHAANOS // READY" : "SHAANOS // INITIALIZING KERNEL");
+			ctx.fillText(primary, cxPx, cyPx);
+			if (audioSync) {
+				ctx.font = `400 10px "Geist Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace`;
+				ctx.fillStyle = `rgba(148,176,196,${(hudAlpha * 0.78).toFixed(3)})`;
+				ctx.fillText("AUDIO STREAM HANDOFF ACTIVE", cxPx, cyPx + 18);
+			}
+			ctx.restore();
+		}
+
+		if (rawDissolve >= 1) {
 			c.style.opacity = "0";
 			window.removeEventListener("resize", resize);
-			setTimeout(() => c.remove(), 600);
+			setTimeout(() => c.remove(), 460);
 			return;
 		}
 		requestAnimationFrame(tick);

@@ -13,6 +13,7 @@
 // keyboard), when the key bar shows, and the pinch that sets the font size
 // on phones.
 import { useEffect, useRef, type RefObject } from "react";
+import { ambientAudio } from "../ambientAudio.ts";
 import { trackBottom } from "../bottom.ts";
 import { KW } from "../kw.ts";
 import { installShortcuts } from "../keys.ts";
@@ -72,8 +73,19 @@ export function App() {
 			<PasteDialog />
 			<Confirm />
 			<Toast />
+			<AmbientAudioHost />
 		</>
 	);
+}
+
+function AmbientAudioHost() {
+	const host = useRef<HTMLDivElement>(null);
+	useEffect(() => {
+		const el = host.current;
+		if (!el) return;
+		return ambientAudio.mount(el);
+	}, []);
+	return <div ref={host} aria-hidden="true" className="pointer-events-none fixed bottom-0 right-0 h-px w-px overflow-hidden opacity-0" />;
 }
 
 /**

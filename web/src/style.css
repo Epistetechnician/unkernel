@@ -500,6 +500,39 @@
 	}
 	/* A resource: its icon and its bars, close together. */
 	.tb-meter { gap: 3px; }
+	/* Ambient audio control (#tb-audio, TopBar.tsx): sits in the right status
+	   cluster next to the live system meters, matching their 12px bar geometry. */
+	.tb-audio { gap: 4px; padding: 0 5px; }
+	.tb-audio[data-audio="playing"], .tb-audio[data-audio="loading"] { color: var(--color-accent); }
+	.tb-audio[data-audio="blocked"] { color: var(--color-accent); animation: tb-audio-pulse 1.8s ease-in-out infinite; }
+	.tb-audio[data-audio="paused"] { color: rgb(237 237 237 / 58%); }
+	.tb-audio[data-audio="paused"]:hover { color: var(--color-fg); }
+	.tb-audio-eq { display: inline-flex; align-items: flex-end; gap: 1.5px; height: 11px; width: 9px; }
+	.tb-audio-eq i { display: block; width: 2px; border-radius: 1px; background: currentColor; height: 4px; transition: height .18s ease, opacity .18s ease; }
+	.tb-audio-eq i:nth-child(1) { height: 4px; }
+	.tb-audio-eq i:nth-child(2) { height: 7px; }
+	.tb-audio-eq i:nth-child(3) { height: 5px; }
+	.tb-audio[data-audio="playing"] .tb-audio-eq i:nth-child(1) { animation: tb-eq 1.15s ease-in-out infinite; }
+	.tb-audio[data-audio="playing"] .tb-audio-eq i:nth-child(2) { animation: tb-eq 0.92s ease-in-out 0.18s infinite; }
+	.tb-audio[data-audio="playing"] .tb-audio-eq i:nth-child(3) { animation: tb-eq 1.28s ease-in-out 0.34s infinite; }
+	.tb-audio[data-audio="loading"] .tb-audio-eq i { opacity: .65; animation: tb-eq 1.5s ease-in-out infinite; }
+	.tb-audio[data-audio="paused"] .tb-audio-eq i { opacity: .55; }
+}
+@keyframes tb-eq {
+	0%, 100% { height: 3px; }
+	50% { height: 11px; }
+}
+@keyframes tb-audio-pulse {
+	0%, 100% { opacity: 1; }
+	50% { opacity: .52; }
+}
+@media (prefers-reduced-motion: reduce) {
+	.tb-audio[data-audio="blocked"],
+	.tb-audio[data-audio="playing"] .tb-audio-eq i,
+	.tb-audio[data-audio="loading"] .tb-audio-eq i { animation: none; }
+	.tb-audio[data-audio="playing"] .tb-audio-eq i:nth-child(1) { height: 6px; }
+	.tb-audio[data-audio="playing"] .tb-audio-eq i:nth-child(2) { height: 10px; }
+	.tb-audio[data-audio="playing"] .tb-audio-eq i:nth-child(3) { height: 7px; }
 }
 /* The Control Center item (#tb-status, TopBar.tsx; its popover is
    ControlCenter.tsx #tb-cc) shows the state: plain while the page boots and
@@ -528,6 +561,8 @@
 	& .tb-btn:active { background: rgb(0 0 0 / 18%); }
 	& .tb-detail { color: rgb(17 17 17 / 60%); }
 	& .tb-off { color: rgb(17 17 17 / 50%); }
+	& .tb-audio[data-audio="playing"], & .tb-audio[data-audio="loading"], & .tb-audio[data-audio="blocked"] { color: #6e5832; }
+	& .tb-audio[data-audio="paused"] { color: rgb(17 17 17 / 52%); }
 	& .tb-track { fill: rgb(0 0 0 / 22%); }
 }
 :root[data-wallpaper="light"] #app:not([data-state="halted"], [data-state="error"]):where(:not(.compact)) #topbar:where(:not([data-dark])) #tb-status { color: #111; }
