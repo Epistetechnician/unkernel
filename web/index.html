@@ -223,5 +223,66 @@
 <noscript><div class="fixed inset-0 z-50 grid place-items-center bg-bg p-6 text-center"><div class="max-w-[420px]"><h1 class="mb-1.5 text-lg font-semibold">JavaScript is required</h1><p class="text-[13.5px] text-muted">This page boots a Linux kernel compiled to WebAssembly, which needs JavaScript. Enable it for this site and reload.</p></div></div></noscript>
 
 <script type="module" src="/src/main.tsx"></script>
+<canvas id="shaan-ascii-veil" aria-hidden="true" style="position:fixed;inset:0;z-index:99999;width:100vw;height:100vh;pointer-events:none;background:#141414;transition:opacity 0.55s ease-out"></canvas>
+<script>
+(() => {
+	const c = document.getElementById("shaan-ascii-veil");
+	if (!c || window.matchMedia("(prefers-reduced-motion: reduce)").matches) { c?.remove(); return; }
+	const ctx = c.getContext("2d");
+	if (!ctx) { c.remove(); return; }
+	const chars = " .:-=+*#%@";
+	const t0 = performance.now();
+	let bootedAt = 0;
+	const cell = 12;
+	let w = 0, h = 0, cols = 0, rows = 0;
+	const resize = () => {
+		w = c.width = window.innerWidth;
+		h = c.height = window.innerHeight;
+		cols = Math.ceil(w / cell);
+		rows = Math.ceil(h / cell);
+	};
+	resize();
+	window.addEventListener("resize", resize);
+	const tick = (now) => {
+		const elapsed = (now - t0) / 1000;
+		const app = document.getElementById("app");
+		if (!bootedAt && ((app && !app.hasAttribute("data-blank") && elapsed > 0.7) || elapsed > 2.2)) {
+			bootedAt = now;
+		}
+		const dissolve = bootedAt ? Math.min(1, (now - bootedAt) / 900) : 0;
+		ctx.fillStyle = `rgba(20, 20, 20, ${1 - dissolve * 0.92})`;
+		ctx.clearRect(0, 0, w, h);
+		ctx.fillRect(0, 0, w, h);
+		ctx.font = `600 ${cell}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+		ctx.textBaseline = "top";
+		const cx = cols * 0.5, cy = rows * 0.48;
+		const maxR = Math.hypot(cx, cy);
+		const clearR = dissolve * maxR * 1.25;
+		for (let y = 0; y < rows; y++) {
+			for (let x = 0; x < cols; x++) {
+				const dx = x - cx, dy = y - cy;
+				const r = Math.hypot(dx, dy);
+				if (r < clearR) continue;
+				const ang = Math.atan2(dy, dx) + elapsed * 2.4 - r * 0.08;
+				const v = 0.5 + 0.5 * Math.sin(r * 0.28 - elapsed * 5.2 + Math.cos(ang * 3) * 1.4);
+				const idx = Math.min(chars.length - 1, Math.floor(v * chars.length));
+				const ch = chars[idx];
+				if (ch === " ") continue;
+				const alpha = Math.max(0, (1 - dissolve) * (0.25 + v * 0.75));
+				ctx.fillStyle = v > 0.62 ? `rgba(223,208,178,${alpha.toFixed(2)})` : `rgba(91,138,166,${(alpha * 0.75).toFixed(2)})`;
+				ctx.fillText(ch, x * cell, y * cell);
+			}
+		}
+		if (dissolve >= 1) {
+			c.style.opacity = "0";
+			window.removeEventListener("resize", resize);
+			setTimeout(() => c.remove(), 600);
+			return;
+		}
+		requestAnimationFrame(tick);
+	};
+	requestAnimationFrame(tick);
+})();
+</script>
 </body>
 </html>
