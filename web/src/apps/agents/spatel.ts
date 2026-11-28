@@ -1,131 +1,23 @@
 // SPDX-License-Identifier: MIT
 // spatel — Shaan Patel's live model + harness CLI inside shaanOS.
-// Connects from the in-browser Linux guest to the Raspberry Pi 5 WebSocket
-// harness (wss://term.shaan4d.xyz/ws with Tailscale Funnel failover) using
-// pure Python 3 stdlib (zero pip dependencies).
+// Connects over AF_VSOCK (CID 2, port 1042) to the browser host's WebSocket
+// bridge (wss://term.shaan4d.xyz/ws) so it works without needing a Wisp proxy.
 import type { TerminalApp } from "../types.ts";
 
 const SPATEL_CLI = `#!/usr/bin/env python3
-import base64
-import hashlib
 import json
-import os
 import select
 import socket
-import ssl
-import struct
 import sys
-import urllib.parse
 
-ENDPOINTS = [
-    os.environ.get("SPATEL_WS_URL", "").strip(),
-    "wss://term.shaan4d.xyz/ws",
-    "wss://raspberrypi.taila980b4.ts.net/spatel-terminal",
-]
-ENDPOINTS = [u for u in ENDPOINTS if u]
+VSOCK_CID_HOST = 2
+VSOCK_PORT = 1042
 
 GOLD = "\\x1b[38;2;223;208;178m"
 MUTED = "\\x1b[38;2;138;134;126m"
 CORAL = "\\x1b[38;2;226;125;114m"
 RESET = "\\x1b[0m"
 BOLD = "\\x1b[1m"
-
-
-class SimpleWS:
-    def __init__(self, url: str, origin: str = "https://shaan4d.xyz", timeout: float = 8.0):
-        parsed = urllib.parse.urlparse(url)
-        self.host = parsed.hostname or ""
-        self.port = parsed.port or (443 if parsed.scheme == "wss" else 80)
-        self.path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-        raw = socket.create_connection((self.host, self.port), timeout=timeout)
-        if parsed.scheme == "wss":
-            ctx = ssl.create_default_context()
-            self.sock = ctx.wrap_socket(raw, server_hostname=self.host)
-        else:
-            self.sock = raw
-        key = base64.b64encode(os.urandom(16)).decode()
-        req = (
-            f"GET {self.path} HTTP/1.1\\r\\n"
-            f"Host: {self.host}\\r\\n"
-            f"Upgrade: websocket\\r\\n"
-            f"Connection: Upgrade\\r\\n"
-            f"Sec-WebSocket-Key: {key}\\r\\n"
-            f"Sec-WebSocket-Version: 13\\r\\n"
-            f"Origin: {origin}\\r\\n\\r\\n"
-        )
-        self.sock.sendall(req.encode())
-        resp = b""
-        while b"\\r\\n\\r\\n" not in resp:
-            chunk = self.sock.recv(1024)
-            if not chunk:
-                raise ConnectionError("WebSocket handshake closed")
-            resp += chunk
-        if b"101" not in resp.split(b"\\r\\n", 1)[0]:
-            raise ConnectionError(f"Handshake rejected: {resp.split(b'\\r\\n', 1)[0].decode(errors='replace')}")
-        self.buf = resp.split(b"\\r\\n\\r\\n", 1)[1]
-
-    def _read_exact(self, n: int) -> bytes:
-        while len(self.buf) < n:
-            chunk = self.sock.recv(4096)
-            if not chunk:
-                raise EOFError("Connection closed")
-            self.buf += chunk
-        out, self.buf = self.buf[:n], self.buf[n:]
-        return out
-
-    def recv(self) -> tuple[int, bytes]:
-        b1, b2 = self._read_exact(2)
-        opcode = b1 & 0x0F
-        masked = (b2 & 0x80) != 0
-        length = b2 & 0x7F
-        if length == 126:
-            length = struct.unpack("!H", self._read_exact(2))[0]
-        elif length == 127:
-            length = struct.unpack("!Q", self._read_exact(8))[0]
-        mask = self._read_exact(4) if masked else b""
-        payload = self._read_exact(length)
-        if masked:
-            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        if opcode == 0x9:  # ping -> pong
-            self.send_frame(0xA, payload)
-            return self.recv()
-        return opcode, payload
-
-    def send_frame(self, opcode: int, payload: bytes) -> None:
-        mask = os.urandom(4)
-        header = bytearray([0x80 | opcode])
-        n = len(payload)
-        if n < 126:
-            header.append(0x80 | n)
-        elif n < 65536:
-            header.append(0x80 | 126)
-            header.extend(struct.pack("!H", n))
-        else:
-            header.append(0x80 | 127)
-            header.extend(struct.pack("!Q", n))
-        header.extend(mask)
-        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        self.sock.sendall(bytes(header) + masked)
-
-    def send_text(self, text: str) -> None:
-        self.send_frame(0x1, text.encode("utf-8"))
-
-    def close(self) -> None:
-        try:
-            self.send_frame(0x8, b"")
-            self.sock.close()
-        except Exception:
-            pass
-
-
-def connect() -> SimpleWS:
-    last_err = None
-    for url in ENDPOINTS:
-        try:
-            return SimpleWS(url)
-        except Exception as e:
-            last_err = e
-    raise RuntimeError(f"Could not connect to spatel harness ({last_err})")
 
 
 def handle_event(raw: str) -> bool:
@@ -142,6 +34,10 @@ def handle_event(raw: str) -> bool:
     elif kind == "clear":
         sys.stdout.write("\\x1b[2J\\x1b[H")
         sys.stdout.flush()
+    elif kind == "error":
+        sys.stderr.write(f"{CORAL}spatel:{RESET} {msg.get('message', 'connection error')}\\n")
+        sys.stderr.flush()
+        return True
     elif kind == "busy" and not msg.get("busy", False):
         return True
     return False
@@ -150,45 +46,50 @@ def handle_event(raw: str) -> bool:
 def main() -> int:
     one_shot = " ".join(sys.argv[1:]).strip()
     try:
-        ws = connect()
+        sock = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+        sock.connect((VSOCK_CID_HOST, VSOCK_PORT))
     except Exception as e:
-        sys.stderr.write(f"{CORAL}spatel:{RESET} {e}\\n")
+        sys.stderr.write(f"{CORAL}spatel:{RESET} could not open host vsock bridge ({e})\\n")
         return 1
 
-    ws.sock.setblocking(False)
+    sock.setblocking(False)
     if one_shot:
-        ws.send_text(json.dumps({"type": "cmd", "line": one_shot}))
+        sock.sendall((json.dumps({"type": "cmd", "line": one_shot}) + "\\n").encode("utf-8"))
     else:
-        sys.stdout.write(f"{GOLD}{BOLD}spatel{RESET} {MUTED}connected to shaan4d.xyz harness — type 'help' or 'exit'{RESET}\\n")
+        sys.stdout.write(f"{GOLD}{BOLD}spatel{RESET} {MUTED}connected via shaanOS bridge — type 'help' or 'exit'{RESET}\\n")
         sys.stdout.flush()
 
+    buf = b""
     try:
         while True:
-            rlist = [ws.sock] if one_shot else [ws.sock, sys.stdin]
+            rlist = [sock] if one_shot else [sock, sys.stdin]
             readable, _, _ = select.select(rlist, [], [], 0.25)
-            if ws.sock in readable:
-                ws.sock.setblocking(True)
+            if sock in readable:
                 try:
-                    op, payload = ws.recv()
-                except EOFError:
+                    chunk = sock.recv(4096)
+                except BlockingIOError:
+                    chunk = b""
+                if not chunk:
                     break
-                finally:
-                    ws.sock.setblocking(False)
-                if op == 0x8:
-                    break
-                if op == 0x1:
-                    done = handle_event(payload.decode("utf-8", errors="replace"))
+                buf += chunk
+                while b"\\n" in buf:
+                    raw_line, buf = buf.split(b"\\n", 1)
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    done = handle_event(line)
                     if one_shot and done:
-                        break
+                        return 0
             if not one_shot and sys.stdin in readable:
                 line = sys.stdin.readline()
                 if not line or line.strip() in ("exit", "quit"):
                     break
-                ws.send_text(json.dumps({"type": "cmd", "line": line.rstrip("\\r\\n")}))
+                payload = json.dumps({"type": "cmd", "line": line.rstrip("\\r\\n")}) + "\\n"
+                sock.sendall(payload.encode("utf-8"))
     except KeyboardInterrupt:
         pass
     finally:
-        ws.close()
+        sock.close()
     return 0
 
 
@@ -217,7 +118,6 @@ export default {
 	desc: "Chat with Shaan's live model + harness (shaanpatel-cv-pico on RPi5)",
 	icon: { svg: '<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M4 17l5-5-5-5M11 19h9"/>' },
 	colors: ["#dfd0b2", "#262118"],
-	needs: { net: true },
 	packages: { alpine: ["python3"], debian: ["python3"] },
 	terminal: "window",
 	files: {

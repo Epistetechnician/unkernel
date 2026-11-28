@@ -44,6 +44,7 @@ import { APPLE, CHORD, keyFor, PREFIX } from "./keys.ts";
 import { dropLegacyScope } from "./sw.ts";
 import { clearResumeRequest, setResumeRequest, takeResumeRequest } from "./ui.ts";
 import { createTerminals, ctrlCInterrupts, pasteText, setTermFont, termText, TERM_OPTIONS } from "./wterms.ts";
+import { serveSpatelBridge } from "./spatel-bridge.ts";
 import { attachWayland, waylandApi } from "./wayland.ts";
 import {
 	BootError, ConsoleRouter, KernelInstance, SnapshotCommitError, WorkerKernel, bundledBoot, createAudioOut, createKernel, loadKernelModule, openDistroDisk, serveWasiPrograms, snapshotDiskMismatch,
@@ -1751,7 +1752,8 @@ export function start(): void {
 		// The guest's WASI programs (.wasm files, run by kwwasi over vsock port 1021)
 		// on the page's wasm engine, each in a Web Worker (js/web/wasi.ts).
 		const wasi = vm.vsock ? serveWasiPrograms(vm.vsock, { log }) : undefined;
-		void vm.exited.then(() => { vmExited = true; wasi?.close(); });
+		const spatelBridge = vm.vsock ? serveSpatelBridge(vm.vsock, { log }) : undefined;
+		void vm.exited.then(() => { vmExited = true; wasi?.close(); spatelBridge?.close(); });
 		g.vm = vm;
 		KW.vm = vm;
 		// The guest preview (preview.ts) relays /vm/<id>/<port>/ to vm.fetch().
