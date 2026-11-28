@@ -85,6 +85,7 @@ const DEFAULT_LUMA = 0.04;
 
 /** Built-in wallpapers, drawn in CSS. */
 export const PRESETS: Preset[] = [
+	{ id: "obsidian", name: "Obsidian", css: "radial-gradient(95% 75% at 82% 8%, rgb(223 208 178 / 13%), transparent 65%), radial-gradient(85% 65% at 12% 88%, rgb(91 138 166 / 16%), transparent 68%), linear-gradient(165deg, #1b1a18 0%, #141414 48%, #0b0b0a 100%)", luma: 0.06 },
 	{ id: "graphite", name: "Graphite", css: "linear-gradient(165deg, #2a2a2a 0%, #131313 45%, #050505 100%)", luma: 0.08 },
 	{ id: "midnight", name: "Midnight", css: "radial-gradient(120% 90% at 15% 0%, #1d2c52 0%, #0a1328 45%, #03050b 100%)", luma: 0.06 },
 	{ id: "aurora", name: "Aurora", css: "radial-gradient(80% 60% at 82% 8%, rgb(30 170 135 / 50%), transparent 70%), radial-gradient(90% 70% at 8% 35%, rgb(80 64 190 / 50%), transparent 70%), linear-gradient(#06080f, #020305)", luma: 0.1 },
@@ -122,7 +123,7 @@ export const PHOTOS: Photo[] = [
 	{ id: "16", author: "Paul Jarvis", w: 2500, h: 1667, src: "gkT4FfgHO5o" },
 ];
 
-export const DEFAULT_PREFS: Prefs = { wallpaper: { kind: "random" }, dim: DIM_DEFAULT, blur: false, last: null };
+export const DEFAULT_PREFS: Prefs = { wallpaper: { kind: "preset", id: "obsidian" }, dim: DIM_DEFAULT, blur: false, last: null };
 
 const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
 const isStr = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length < 200;
@@ -140,8 +141,9 @@ export function parsePrefs(raw: string | null): Prefs {
 	let v: Partial<Record<keyof Prefs, unknown>>;
 	try { v = JSON.parse(raw ?? "{}") ?? {}; } catch { return { ...DEFAULT_PREFS }; }
 	const w = v.wallpaper as { kind?: unknown; id?: unknown; photo?: unknown } | undefined;
-	let wallpaper: Wallpaper = { kind: "random" };
-	if (w?.kind === "default") wallpaper = { kind: "default" };
+	let wallpaper: Wallpaper = { kind: "preset", id: "obsidian" };
+	if (w?.kind === "random") wallpaper = { kind: "random" };
+	else if (w?.kind === "default") wallpaper = { kind: "default" };
 	else if (w?.kind === "preset" && PRESETS.some((p) => p.id === w.id)) wallpaper = { kind: "preset", id: w.id as string };
 	else if (w?.kind === "photo") { const photo = parsePhoto(w.photo); if (photo) wallpaper = { kind: "photo", photo }; }
 	return {

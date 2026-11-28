@@ -21,19 +21,19 @@
 	--font-sans: "Geist Variable", system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Helvetica Neue", Arial, sans-serif;
 	--font-mono: "Geist Mono Variable", ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Mono", "Roboto Mono", "DejaVu Sans Mono", Menlo, Consolas, "Liberation Mono", monospace;
 
-	--color-bg: #000;
-	--color-surface: #0a0a0a;
-	--color-hover: #1a1a1a;
-	--color-line: #242424;
-	--color-line-strong: #333;
-	--color-fg: #ededed;
-	--color-muted: #a1a1a1;
-	--color-faint: #7d7d7d; /* 5:1 on black */
-	--color-ok: #45d483;
-	--color-warn: #f5a524;
-	--color-err: #ff6166;
-	--color-off: #8f8f8f;
-	--color-accent: #52a8ff;
+	--color-bg: #141414;
+	--color-surface: #181818;
+	--color-hover: #22201d;
+	--color-line: #2e2c28;
+	--color-line-strong: #3d3a34;
+	--color-fg: #f0ede6;
+	--color-muted: #b5b0a8;
+	--color-faint: #7d7971; /* 5:1 on obsidian */
+	--color-ok: #7ed6a8;
+	--color-warn: #e8b468;
+	--color-err: #e27d72;
+	--color-off: #8f8b84;
+	--color-accent: #dfd0b2;
 }
 
 :root {
