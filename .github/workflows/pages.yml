@@ -28,6 +28,7 @@ jobs:
       - run: pnpm -C web build
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NITRO_PRESET: static
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
