@@ -78,7 +78,7 @@
 //   KW_GL=<dir> | 0           the GL renderer (virgl.mjs, virgl.wasm) | none
 //   KW_VK=<dir> | 0           the Vulkan translator (kwvk-naga.wasm) | none
 //   KW_KERNEL_RELEASE=<tag>   this release instead of the newest (e.g. v0.2.0)
-//   KW_MIRROR=<url>           the release mirror (the base before /<tag>/<file>)
+//   KW_MIRROR=<url>           the release mirror; /releases stages it in the static build
 //   KW_LOCAL=1 | 0            use a local build when there is one (default,
 //                             except when CI or VERCEL is set) | never
 //   GITHUB_TOKEN, GH_TOKEN    for the GitHub API (60 requests an hour without
@@ -170,6 +170,7 @@ export interface PageSource {
 
 /** The URLs a page loads from the release mirror (page.json's files under /<tag>/). */
 export interface PageRemote {
+	stage?: (publicDir: string) => Promise<void>;
 	kernel: string;
 	kernelSmp: string | null;
 	/** virgl.mjs (it loads virgl.wasm next to itself), or null. */
@@ -439,6 +440,23 @@ async function releaseSource(why: string): Promise<PageSource> {
 	// The gzipped copy where there is one (the SDK gunzips it).
 	const pick = (f: PageFile) => url(f.gz?.file ?? f.file);
 	const gl = j.gl?.find((f) => f.file === GL_FILES[0]) ?? null;
+	// GitHub Pages cannot proxy the mirror. Ship precisely the files this
+	// release references, including the uncompressed sibling loaded by virgl.mjs.
+	const stage = MIRROR !== "/releases" ? undefined : async (publicDir: string) => {
+		if (j.tag !== r.tag || !/^[a-z0-9][a-z0-9._-]*$/i.test(r.tag))
+			throw new Error(`release ${r.tag}: invalid page.json tag ${j.tag}`);
+		const dir = path.join(publicDir, "releases", r.tag);
+		await mkdir(dir, { recursive: true });
+		const files = [j.kernel, j.kernelSmp, j.vk].flatMap(f => f ? [f.gz ?? f] : []);
+		for (const f of [...files, ...(j.gl ?? []), ...entries]) {
+			if (!okFile(f) || !/^[a-z0-9]/.test(f.file)) throw new Error(`invalid release asset: ${f.file}`);
+			const data = await download(r, f.file, why);
+			if (data.byteLength !== f.size || sha256(data) !== f.sha256)
+				throw new Error(`release ${r.tag}: ${f.file} does not match page.json`);
+			await writeFile(path.join(dir, f.file), data);
+			log(`staged ${url(f.file)} (${f.size} bytes)`);
+		}
+	};
 	const distros = entries.map((d) => ({
 		name: d.name, url: url(d.file), size: d.size, file: "", sha256: d.sha256, ...(d.image ? { imageId: d.image } : {}),
 	})).sort(byName);
@@ -448,7 +466,7 @@ async function releaseSource(why: string): Promise<PageSource> {
 		linux: j.linux, base: "", distros, gl: null, vk: null,
 		glWhy: gl ? `release ${r.tag} on the mirror` : `release ${r.tag} has no ${GL_FILES.join(" and ")}`,
 		vkWhy: j.vk ? `release ${r.tag} on the mirror` : `release ${r.tag} has no ${VK_FILE}`,
-		remote: { kernel: pick(j.kernel), kernelSmp: j.kernelSmp ? pick(j.kernelSmp) : null, gl: gl ? url(gl.file) : null, vk: j.vk ? pick(j.vk) : null },
+		remote: { stage, kernel: pick(j.kernel), kernelSmp: j.kernelSmp ? pick(j.kernelSmp) : null, gl: gl ? url(gl.file) : null, vk: j.vk ? pick(j.vk) : null },
 	};
 }
 

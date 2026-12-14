@@ -129,7 +129,10 @@ deploying the page needs no kernel toolchain.
      (`kernel/build.sh all`), cut a release, or name a release that has
      it. So a deploy (Vercel) and CI ship a release, never a local build.
   1 and 2 show as "local build" in About (Settings), 3 as the release's tag.
-- A release: the build (or a dev server, when it starts) downloads only
+- The shaanOS Pages workflow uses `KW_MIRROR=/releases` to stage the pinned
+  release's page assets on the same origin, checking sizes and hashes against
+  `page.json` before upload.
+- Other release mirrors: the build (or a dev server, when it starts) downloads only
   `page.json` and the page loads everything from the release mirror,
   `https://mirror.unkernel.dev/github/pithings/unkernel/releases/download/<tag>/<file>`
   (`KW_MIRROR=<url>` another base), because GitHub serves release assets

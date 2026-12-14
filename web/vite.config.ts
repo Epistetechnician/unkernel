@@ -242,7 +242,7 @@ export default defineConfig({
 				const dev = this.environment.mode === "dev";
 				const s = await pageSource(dev);
 				let up: string, smp: string;
-				const abs = (u: string) => `new URL(${JSON.stringify(u)})`;
+				const abs = (u: string) => `new URL(${JSON.stringify(u)}, globalThis.location.href)`;
 				if (s.remote) {
 					up = abs(s.remote.kernel);
 					smp = s.remote.kernelSmp ? abs(s.remote.kernelSmp) : "null";
@@ -402,6 +402,7 @@ export default defineConfig({
 					if (!output) throw new Error("[kernel] Nitro gave no output directory for the images");
 					const dir = path.join(output.publicDir, "distros");
 					await rm(dir, { recursive: true, force: true });
+					if (s.remote?.stage) return s.remote.stage(output.publicDir);
 					if (s.remote) return console.log(`[kernel] distro images: on the release mirror, none in the output`);
 					await mkdir(dir, { recursive: true });
 					for (const d of s.distros) {

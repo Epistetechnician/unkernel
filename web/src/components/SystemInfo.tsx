@@ -131,6 +131,13 @@ function Errors() {
 					<div id={i === stop ? "fatal-msg" : undefined} className="break-words whitespace-pre-wrap">{e.message}</div>
 					{i === stop ? <div id="fatal-hint" hidden={!e.hint} className="mt-1 text-[11.5px] text-muted">{e.hint}</div>
 						: e.hint && <div className="mt-1 text-[11.5px] text-faint">{e.hint}</div>}
+					{i === stop && (e.kind === "fetch" || e.kind === "distro") && (
+						<div className="mt-2 flex flex-wrap gap-2">
+							<button type="button" className="btn btn-sm" onClick={() => location.reload()}>Retry boot</button>
+							{e.kind === "distro" && <a className="btn btn-sm" href="?distro=none">Start base shell</a>}
+							<a className="btn btn-sm" href="https://shaan4d.xyz/#install">Use web terminal</a>
+						</div>
+					)}
 					{e.detail && (
 						<details className="mt-1">
 							<summary className="cursor-pointer text-[11.5px] text-faint hover:text-muted">details</summary>
