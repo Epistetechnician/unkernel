@@ -49,7 +49,7 @@ const CACHE_PATH = "/__kw/wallpaper";
 const PREFS_KEY = "kw.desktop";
 export const HINT_KEY = "kw.wallpaper-hint";
 /** The longest side of a photo fetched for the wallpaper, in device pixels. */
-export const PHOTO_MAX = 2560;
+export const PHOTO_MAX = 3840;
 /** The thumbnails' size (Settings' grid: about 100 css px wide, at 2x). */
 const THUMB_W = 240, THUMB_H = 150;
 /** At or above this luma (0 to 1, after the dim) the wallpaper is light under the chrome. */

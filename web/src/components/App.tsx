@@ -14,6 +14,7 @@
 // on phones.
 import { useEffect, useRef, type RefObject } from "react";
 import { ambientAudio } from "../ambientAudio.ts";
+import { mountAsciiPortal } from "../asciiPortal.ts";
 import { trackBottom } from "../bottom.ts";
 import { KW } from "../kw.ts";
 import { installShortcuts } from "../keys.ts";
@@ -44,6 +45,7 @@ export function App() {
 	usePinchFont(cfg.mobile);
 	// Before boot.ts adds display.ts's key listener, so the prefix comes first.
 	useEffect(installShortcuts, []);
+	useEffect(mountAsciiPortal, []);
 
 	return (
 		<>

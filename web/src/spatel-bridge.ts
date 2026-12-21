@@ -6,46 +6,94 @@
 import type { Vsock } from "./sdk.ts";
 
 export const SPATEL_VSOCK_PORT = 1042;
-const SPATEL_WS_URL = "wss://term.shaan4d.xyz/ws";
+const SPATEL_WS_URLS = [
+	"wss://term.shaan4d.xyz/ws",
+	"wss://raspberrypi.taila980b4.ts.net/spatel-terminal",
+] as const;
+
+/** Normalize guest->server JSON (including legacy `type: "cmd"` -> `"input"` for cached profiles). */
+function normalizeOutgoing(line: string): string {
+	try {
+		const parsed = JSON.parse(line) as Record<string, unknown>;
+		if (parsed && typeof parsed === "object" && parsed.type === "cmd") {
+			return JSON.stringify({ ...parsed, type: "input" });
+		}
+	} catch {
+		return JSON.stringify({ type: "input", line });
+	}
+	return line;
+}
 
 export function serveSpatelBridge(vsock: Vsock, opts?: { log?: (m: string) => void }): { close(): void } {
 	const listener = vsock.listen(SPATEL_VSOCK_PORT, (conn) => {
-		const ws = new WebSocket(SPATEL_WS_URL);
 		const writer = conn.writable.getWriter();
 		const reader = conn.readable.getReader();
 		const dec = new TextDecoder();
 		const pending: string[] = [];
+		let ws: WebSocket | undefined;
 		let closed = false;
+		let urlIdx = 0;
 
 		const shutdown = () => {
 			if (closed) return;
 			closed = true;
-			try { ws.close(); } catch { /* ignore */ }
+			try { ws?.close(); } catch { /* ignore */ }
 			try { reader.cancel(); } catch { /* ignore */ }
 			try { writer.close(); } catch { /* ignore */ }
 			conn.close();
 		};
 
-		ws.addEventListener("open", () => {
-			while (pending.length) {
-				const msg = pending.shift()!;
-				ws.send(msg);
-			}
-		});
+		const connect = (): WebSocket | undefined => {
+			if (closed) return undefined;
+			const url = SPATEL_WS_URLS[urlIdx]!;
+			const sock = new WebSocket(url);
+			ws = sock;
+			let opened = false;
 
-		ws.addEventListener("message", (ev) => {
-			if (closed) return;
-			const data = typeof ev.data === "string" ? ev.data : "";
-			if (!data) return;
-			void writer.write(`${data}\n`).catch(shutdown);
-		});
+			sock.addEventListener("open", () => {
+				if (closed || ws !== sock) { sock.close(); return; }
+				opened = true;
+				while (pending.length) {
+					sock.send(pending.shift()!);
+				}
+			});
 
-		ws.addEventListener("error", () => {
-			opts?.log?.("spatel-bridge: WebSocket error (check SPATEL_ALLOWED_ORIGINS on RPi5)");
-			void writer.write(`${JSON.stringify({ type: "error", message: "WebSocket connection to wss://term.shaan4d.xyz/ws failed (ensure https://os.shaan4d.xyz is in SPATEL_ALLOWED_ORIGINS on the RPi5)" })}\n`).catch(() => {}).finally(shutdown);
-		});
+			sock.addEventListener("message", (ev) => {
+				if (closed || ws !== sock) return;
+				const data = typeof ev.data === "string" ? ev.data : "";
+				if (!data) return;
+				void writer.write(`${data}\n`).catch(shutdown);
+			});
 
-		ws.addEventListener("close", shutdown);
+			sock.addEventListener("error", () => {
+				if (closed || ws !== sock) return;
+				if (!opened && urlIdx + 1 < SPATEL_WS_URLS.length) {
+					urlIdx++;
+					try { sock.close(); } catch { /* ignore */ }
+					ws = connect();
+					return;
+				}
+				opts?.log?.(`spatel-bridge: WebSocket error on ${url} (check SPATEL_ALLOWED_ORIGINS on RPi5)`);
+				void writer
+					.write(`${JSON.stringify({ type: "error", message: `WebSocket connection to ${url} failed` })}\n`)
+					.catch(() => {})
+					.finally(shutdown);
+			});
+
+			sock.addEventListener("close", () => {
+				if (closed || ws !== sock) return;
+				if (!opened && urlIdx + 1 < SPATEL_WS_URLS.length) {
+					urlIdx++;
+					ws = connect();
+					return;
+				}
+				shutdown();
+			});
+
+			return sock;
+		};
+
+		ws = connect();
 
 		void (async () => {
 			let buf = "";
@@ -56,11 +104,12 @@ export function serveSpatelBridge(vsock: Vsock, opts?: { log?: (m: string) => vo
 					buf += dec.decode(value, { stream: true });
 					let nl: number;
 					while ((nl = buf.indexOf("\n")) !== -1) {
-						const line = buf.slice(0, nl).trim();
+						const raw = buf.slice(0, nl).trim();
 						buf = buf.slice(nl + 1);
-						if (!line) continue;
-						if (ws.readyState === WebSocket.OPEN) ws.send(line);
-						else if (ws.readyState === WebSocket.CONNECTING) pending.push(line);
+						if (!raw) continue;
+						const line = normalizeOutgoing(raw);
+						if (ws && ws.readyState === WebSocket.OPEN) ws.send(line);
+						else pending.push(line);
 					}
 				}
 			} catch { /* guest closed */ }
