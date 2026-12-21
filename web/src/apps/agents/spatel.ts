@@ -293,8 +293,17 @@ Linux 7.x kernel in WebAssembly (unkernel).
 - \`spatel search kailas\`   — BM25 search across essays & research claims
 - \`spatel verify arc-membrane\` — live SHA-256 + Ed25519 manifest verification
 
-Everything you change in this Linux environment persists in your browser's
-IndexedDB. Install any package with \`apt\` (Debian) or \`apk\` (Alpine).
+Everything you change in this Linux 7.3.8+ environment persists in your
+browser via OPFS (or IndexedDB fallback). Install any package with \`apt\`
+(Debian) or \`apk\` (Alpine).
+
+Open the **shaan4d** folder in the Launcher or Dock for:
+- **shaanOS Lab** (\`shaan-lab\`) — identity card, system telemetry & repo stack
+- **Epistemic Ledger** (\`shaan-ledger\`) — 3-seed wins, honest nulls, retractions & challenges
+- **Research Studies** (\`shaan-studies\`) — 17 monographs with scope ceilings
+- **Essays** (\`shaan-essays\`) — 19 essays (AI assurance, crypto, markets, commons)
+- **Statebook Markets** (\`shaan-markets\`) — dual-venue Polymarket/Kalshi & tamper demo
+- **Kerr & Lorenz** (\`shaan-viz\`) — live ASCII physics visualizer
 `;
 
 export default {

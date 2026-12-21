@@ -86,6 +86,7 @@ const DEFAULT_LUMA = 0.04;
 /** Built-in wallpapers, drawn in CSS. */
 export const PRESETS: Preset[] = [
 	{ id: "obsidian", name: "Obsidian", css: "radial-gradient(95% 75% at 82% 8%, rgb(223 208 178 / 13%), transparent 65%), radial-gradient(85% 65% at 12% 88%, rgb(91 138 166 / 16%), transparent 68%), linear-gradient(165deg, #1b1a18 0%, #141414 48%, #0b0b0a 100%)", luma: 0.06 },
+	{ id: "horizon", name: "Kerr Horizon", css: "radial-gradient(46% 36% at 50% 48%, #050506 0%, #050506 42%, rgb(223 208 178 / 22%) 50%, rgb(91 138 166 / 18%) 62%, transparent 82%), radial-gradient(110% 34% at 50% 49%, rgb(223 208 178 / 16%), transparent 70%), linear-gradient(180deg, #0d0e11 0%, #141414 52%, #08090a 100%)", luma: 0.05 },
 	{ id: "graphite", name: "Graphite", css: "linear-gradient(165deg, #2a2a2a 0%, #131313 45%, #050505 100%)", luma: 0.08 },
 	{ id: "midnight", name: "Midnight", css: "radial-gradient(120% 90% at 15% 0%, #1d2c52 0%, #0a1328 45%, #03050b 100%)", luma: 0.06 },
 	{ id: "aurora", name: "Aurora", css: "radial-gradient(80% 60% at 82% 8%, rgb(30 170 135 / 50%), transparent 70%), radial-gradient(90% 70% at 8% 35%, rgb(80 64 190 / 50%), transparent 70%), linear-gradient(#06080f, #020305)", luma: 0.1 },

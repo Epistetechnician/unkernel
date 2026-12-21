@@ -29,7 +29,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NITRO_PRESET: static
-          KW_KERNEL_RELEASE: v0.2.0-261127-3b71fa5
+          KW_KERNEL_RELEASE: v0.3.0-261211-8c60aa6
           KW_MIRROR: /releases
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
