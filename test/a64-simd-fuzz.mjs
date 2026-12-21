@@ -13,7 +13,10 @@
 //     -cpu cortex-a53 (ARMv8.0 with the crypto extensions; SIGILL or not),
 //     disassembling the words where they disagree with llvm-mc. kwemu
 //     ILLEGAL where qemu runs it is expected only for PMULL on 64-bit lanes
-//     while the PMULL feature is off; anything else is a failure;
+//     while the PMULL feature is off, and kwemu running what qemu refuses
+//     only for SDOT/UDOT (FEAT_DotProd, which cortex-a53 lacks; their
+//     results are compared under qemu's default cpu, which has it); anything
+//     else is a failure;
 //  2. results: every word legal on both runs under qemu and under the
 //     native harness; V0..V31 and FPSR must hash the same. Default:
 //     test/guest/a64/simdtest ("W"/"w" mode, 16 integer register states, FPCR
@@ -84,6 +87,40 @@ const pool = fpMode ? fpTemplates : templates;
 
 const hex = (w) => w.toString(16).padStart(8, "0");
 const words = new Set();
+const targets = new Map();
+if (fpMode && count >= 50000) {
+  for (const [name, base] of Object.entries({
+    FADDP: 0x7e30d800, FMAXNMP: 0x7e30c800, FMINNMP: 0x7eb0c800,
+    FMAXP: 0x7e30f800, FMINP: 0x7eb0f800,
+  })) {
+    targets.set(name + ".S", base);
+    targets.set(name + ".D", base | 0x400000);
+  }
+  targets.set("FMULX.S", 0x5e22dc00);
+  targets.set("FMULX.D", 0x5e62dc00);
+  targets.set("FMULX.2S", 0xe22dc00);
+  targets.set("FMULX.4S", 0x4e22dc00);
+  targets.set("FMULX.2D", 0x4e62dc00);
+  targets.set("FMULX.S.elem", 0x7f829000);
+  targets.set("FMULX.D.elem", 0x7fc29000);
+  targets.set("FMULX.2S.elem", 0x2f829000);
+  targets.set("FMULX.4S.elem", 0x6f829000);
+  targets.set("FMULX.2D.elem", 0x6fc29000);
+  targets.set("FRECPS.S", 0x5e22fc00);
+  targets.set("FRECPS.D", 0x5e62fc00);
+  targets.set("FRECPS.2S", 0xe22fc00);
+  targets.set("FRECPS.4S", 0x4e22fc00);
+  targets.set("FRECPS.2D", 0x4e62fc00);
+  targets.set("FRSQRTS.S", 0x5ea2fc00);
+  targets.set("FRSQRTS.D", 0x5ee2fc00);
+  targets.set("FRSQRTS.2S", 0xea2fc00);
+  targets.set("FRSQRTS.4S", 0x4ea2fc00);
+  targets.set("FRSQRTS.2D", 0x4ee2fc00);
+  for (const base of targets.values()) {
+    const start = rand32();
+    for (let i = 0; i < 256; i++) words.add(hex(base | ((start + 73 * i) & 1023)));
+  }
+}
 while (words.size < count) {
   const [m, v] = pool[rand32() % pool.length];
   words.add(hex(((rand32() & ~m) | v) >>> 0));
@@ -130,7 +167,7 @@ const diff = list.filter((w) => kw.get(w) !== (qm.get(w) !== "ILL"));
 const names = new Map();
 if (diff.length) {
   const input = diff.map((w) => w.match(/../g).reverse().map((b) => "0x" + b).join(" ")).join("\n");
-  const p = spawnSync("llvm-mc", ["--disassemble", "-triple=aarch64", "-mattr=+v8a,+aes", "-show-encoding"], { input, encoding: "utf8" });
+  const p = spawnSync("llvm-mc", ["--disassemble", "-triple=aarch64", "-mattr=+v8a,+aes,+dotprod", "-show-encoding"], { input, encoding: "utf8" });
   for (const line of (p.stdout ?? "").split("\n")) {
     const m = /^\s+(\S+)\s*(.*?)\s*\/\/ encoding: \[(.*)\]/.exec(line);
     if (!m) continue;
@@ -140,6 +177,7 @@ if (diff.length) {
 }
 let unexpected = 0;
 const expected = new Map();
+const dots = [];
 for (const w of diff) {
   const name = names.get(w) ?? "?";
   const mn = name.split(" ")[0];
@@ -148,12 +186,22 @@ for (const w of diff) {
     expected.set(mn, (expected.get(mn) ?? 0) + 1);
     continue;
   }
+  if (kwOk && (mn === "sdot" || mn === "udot")) {
+    expected.set(mn, (expected.get(mn) ?? 0) + 1);
+    dots.push(w);
+    continue;
+  }
   unexpected++;
   if (unexpected <= 40) console.log(`LEGALITY ${w} kwemu ${kwOk ? "ok" : "ILLEGAL"} qemu ${kwOk ? "SIGILL" : "runs"}: ${name}`);
 }
 
 // 3. results of the words both run
 const both = list.filter((w) => kw.get(w) && !qemuIll(w));
+for (const [name, base] of targets) {
+  const hits = both.filter(w => (parseInt(w, 16) & ~1023) === base).length;
+  console.log("hits", name, hits);
+  if (hits < 200) throw new Error("insufficient coverage: " + name);
+}
 // same batches on both sides (simdfptest seeds its states per batch)
 const qr = fpMode ? runBatches(qemu, ["-cpu", "cortex-a53"], "w", both, BATCH) : qm;
 const km = runBatches(join(prefix, "bin", "kwemu-harness"), [], "w", both, BATCH);
@@ -163,9 +211,19 @@ for (const w of both) {
   bad++;
   if (bad <= 40) console.log(`RESULT   ${w} qemu ${qr.get(w)} kwemu ${km.get(w)}${fpMode ? ` (states seed ${seed + Math.floor(both.indexOf(w) / BATCH) * BATCH})` : ""}`);
 }
+// SDOT/UDOT against qemu's default cpu (it has FEAT_DotProd)
+if (dots.length) {
+  const qd = runBatches(qemu, [], "w", dots, BATCH);
+  const kd = runBatches(join(prefix, "bin", "kwemu-harness"), [], "w", dots, BATCH);
+  for (const w of dots) {
+    if (kd.get(w) === qd.get(w)) continue;
+    bad++;
+    if (bad <= 40) console.log(`RESULT   ${w} qemu ${qd.get(w)} kwemu ${kd.get(w)} (dot product)`);
+  }
+}
 
 const illBoth = list.filter((w) => !kw.get(w) && qemuIll(w)).length;
 console.log(`${words.size} words drawn, ${list.length} routed to simd_arith: ${both.length} run on both (${fpMode ? 48 : 16} states each), ${illBoth} ILLEGAL on both`);
-console.log(`expected legality differences (PMULL 1Q): ${[...expected].map(([m, n]) => `${m} ${n}`).join(", ") || "none"}`);
+console.log(`expected legality differences (PMULL 1Q; SDOT/UDOT, ${dots.length} run under qemu's default cpu): ${[...expected].map(([m, n]) => `${m} ${n}`).join(", ") || "none"}`);
 console.log(`unexpected: ${unexpected} legality, ${bad} result`);
 process.exit(unexpected || bad ? 1 : 0);

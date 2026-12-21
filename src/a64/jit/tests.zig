@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const t = std.testing;
+const c = @import("../common.zig");
 const kwemu = @import("../../emu/kwemu.zig");
 const jc = @import("../../emu/jitcore.zig");
 const mach = @import("../machine.zig");
@@ -68,17 +69,315 @@ fn jitStats(m: *Machine) if (jc.enabled) *jc.State else void {
 test "a64 jit: a hand-back resumes at op k of the same decode with XZR = 0" {
     var m = try Machine.init(t.allocator);
     defer m.deinit();
-    // movi, movi (compiled), add_rr reading XZR (handed back), svc.
-    m.code(0x10000, &.{ movz_x0_1, movz_x1_5, add_x4_x1_xzr, svc });
+    // movi, movi (compiled), a load missing the data TLB (handed back),
+    // add_rr reading XZR (run by the ops after it), svc.
+    const ldr_x6_x5: u32 = 0xf940_00a6; // ldr x6, [x5]
+    m.mapData(0x40000, 1);
+    m.regs.x[5] = 0x40000;
+    m.regs.x[6] = 9;
+    m.code(0x10000, &.{ movz_x0_1, movz_x1_5, ldr_x6_x5, add_x4_x1_xzr, svc });
     try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
     try t.expectEqual(@as(u64, 5), m.regs.x[4]);
     try t.expectEqual(@as(u64, 1), m.regs.x[0]);
-    try t.expectEqual(@as(u64, 0x10010), m.regs.pc);
-    try t.expectEqual(@as(u64, 4), m.cpu.icount);
+    try t.expectEqual(@as(u64, 0), m.regs.x[6]);
+    try t.expectEqual(@as(u64, 0x10014), m.regs.pc);
+    try t.expectEqual(@as(u64, 5), m.cpu.icount);
     if (jc.enabled) {
         const st = jitStats(&m);
         try t.expect(st.compiles >= 1);
         try t.expect(st.handbacks >= 1);
+    }
+}
+
+test "a64 jit: fused multiply-add flushes subnormal inputs and sets IDC" {
+    const scale: u64 = @bitCast(@as(f64, 0x1p1000));
+    const unflushed: u64 = @bitCast(@as(f64, 0x1p-74));
+    const one: u128 = @as(u64, @bitCast(@as(f64, 1)));
+    const cases = [_]struct { word: u32, result: u64 }{
+        .{ .word = 0x1f42_0c20, .result = unflushed }, // fmadd d0, d1, d2, d3
+        .{ .word = 0x4e62_cc20, .result = unflushed }, // fmla v0.2d, v1.2d, v2.2d
+        .{ .word = 0x4fc2_5020, .result = unflushed | (1 << 63) }, // fmls v0.2d, v1.2d, v2.d[0]
+    };
+    for (cases) |case| {
+        for ([_]u32{ 0, c.FPCR_FZ }) |fpcr| {
+            var m = try Machine.init(t.allocator);
+            defer m.deinit();
+            m.code(0x10000, &.{ case.word, svc });
+            m.regs.fpcr = fpcr;
+            m.regs.fpsr = c.FPSR_IXC;
+            m.regs.v[1] = (one << 64) | 1;
+            m.regs.v[2] = (one << 64) | scale;
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+            const result = if (fpcr != 0) 0 else case.result;
+            try t.expectEqual(result, @as(u64, @truncate(m.regs.v[0])));
+            try t.expectEqual(c.FPSR_IXC | (if (fpcr != 0) c.FPSR_IDC else 0), m.regs.fpsr);
+            if (jc.enabled) try t.expect(jitStats(&m).compiles >= 1);
+        }
+    }
+}
+
+test "a64 jit: double FMLA and FMLS fuse with IXC set without host FMA" {
+    // Cancellation leaves an in-range, non-power-of-two product error.
+    // Separate multiply and add rounds that error away.
+    const unit = 0x1p-28;
+    const a: f64 = 1 + 3 * unit;
+    const b0: f64 = 1 + 5 * unit;
+    const b1: f64 = 1 + 7 * unit;
+    const cases = [_]struct { word: u32, subtract: bool, lanes: [2]usize }{
+        .{ .word = 0x4e62_cc20, .subtract = false, .lanes = .{ 0, 1 } }, // fmla v0.2d, v1.2d, v2.2d
+        .{ .word = 0x4ee2_cc20, .subtract = true, .lanes = .{ 0, 1 } }, // fmls v0.2d, v1.2d, v2.2d
+        .{ .word = 0x4fc2_1820, .subtract = false, .lanes = .{ 1, 1 } }, // fmla v0.2d, v1.2d, v2.d[1]
+        .{ .word = 0x4fc2_5020, .subtract = true, .lanes = .{ 0, 0 } }, // fmls v0.2d, v1.2d, v2.d[0]
+    };
+    for (cases) |case| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x10000, &.{ case.word, svc });
+        m.regs.fpsr = c.FPSR_IXC;
+        m.regs.v[1] = @bitCast([2]f64{ a, a });
+        m.regs.v[2] = @bitCast([2]f64{ b0, b1 });
+        const sign: f64 = if (case.subtract) -1 else 1;
+        const rounded = [2]f64{ 1 + 8 * unit, 1 + 10 * unit };
+        const residue = [2]f64{ 15 * unit * unit, 21 * unit * unit };
+        m.regs.v[0] = @bitCast([2]f64{ -sign * rounded[case.lanes[0]], -sign * rounded[case.lanes[1]] });
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        try t.expectEqual([2]f64{ sign * residue[case.lanes[0]], sign * residue[case.lanes[1]] }, @as([2]f64, @bitCast(m.regs.v[0])));
+        try t.expectEqual(c.FPSR_IXC, m.regs.fpsr);
+        if (jc.enabled) try t.expect(jitStats(&m).compiles >= 1);
+        if (jc.enabled and kwemu.stats_on and jc.simd_ok and !jc.fma_ok) {
+            const generic = &m.cpu.priv.stats.jit.gen_words;
+            for (0..kwemu.gen_words_n) |entry| {
+                const key = @as(u64, case.word & 0xffff_fc00) | (1 << 32);
+                if (generic[3 * entry] == key) try t.expectEqual(@as(u64, 0), generic[3 * entry + 1]);
+            }
+        }
+    }
+}
+
+test "a64 jit: vector FADDP preserves pair order and clears inactive lanes" {
+    const cases = [_]struct { word: u32, n: u128, m: u128, result: u128 }{
+        .{ // faddp v1.2s, v1.2s, v2.2s, with a subnormal and NaN in inactive lanes
+            .word = 0x2e22_d421,
+            .n = @bitCast([4]u32{ 0x3f80_0000, 0x4000_0000, 1, 0x7f80_0001 }),
+            .m = @bitCast([4]f32{ 10, 20, 30, 40 }),
+            .result = @bitCast([4]f32{ 3, 30, 0, 0 }),
+        },
+        .{ // faddp v2.4s, v1.4s, v2.4s
+            .word = 0x6e22_d422,
+            .n = @bitCast([4]f32{ 1, 2, 3, 4 }),
+            .m = @bitCast([4]f32{ 10, 20, 30, 40 }),
+            .result = @bitCast([4]f32{ 3, 7, 30, 70 }),
+        },
+        .{ // faddp v0.2d, v1.2d, v2.2d
+            .word = 0x6e62_d420,
+            .n = @bitCast([2]f64{ 1, 2 }),
+            .m = @bitCast([2]f64{ 10, 20 }),
+            .result = @bitCast([2]f64{ 3, 30 }),
+        },
+    };
+    for (cases) |case| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x10000, &.{ case.word, svc });
+        m.regs.v[1] = case.n;
+        m.regs.v[2] = case.m;
+        m.regs.fpcr = c.FPCR_FZ;
+        m.regs.fpsr = c.FPSR_IXC;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        try t.expectEqual(case.result, m.regs.v[case.word & 31]);
+        try t.expectEqual(c.FPSR_IXC, m.regs.fpsr);
+        if (jc.enabled) try t.expect(jitStats(&m).compiles >= 1);
+        if (jc.enabled and jc.simd_ok and kwemu.stats_on) {
+            const key = @as(u64, case.word & 0xffff_fc00) | (1 << 32);
+            const generic = &m.cpu.priv.stats.jit.gen_words;
+            for (0..kwemu.gen_words_n) |entry| {
+                if (generic[3 * entry] == key) try t.expectEqual(@as(u64, 0), generic[3 * entry + 1]);
+            }
+        }
+    }
+}
+
+test "a64 jit: vector FADDP respects flush-to-zero and rounding flags" {
+    const cases = [_]struct { fpcr: u32, tiny: u32, result: u32, flags: u32 }{
+        .{ .fpcr = c.FPCR_FZ, .tiny = 1, .result = 0x3f80_0000, .flags = c.FPSR_IDC },
+        .{ .fpcr = 0, .tiny = 0x3300_0000, .result = 0x3f80_0000, .flags = c.FPSR_IXC },
+        .{ .fpcr = 1 << c.FPCR_RMODE_SHIFT, .tiny = 0x3300_0000, .result = 0x3f80_0001, .flags = c.FPSR_IXC },
+    };
+    for (cases) |case| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x10000, &.{ 0x6e22_d422, svc }); // faddp v2.4s, v1.4s, v2.4s
+        m.regs.fpcr = case.fpcr;
+        m.regs.fpsr = if (case.fpcr == c.FPCR_FZ) c.FPSR_IXC else 0;
+        const want_flags = m.regs.fpsr | case.flags;
+        m.regs.v[1] = @bitCast([4]u32{ 0x3f80_0000, case.tiny, 0x8000_0000, 0x8000_0000 });
+        m.regs.v[2] = @bitCast([4]f32{ 10, 20, 30, 40 });
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        const want = [4]u32{ case.result, 0x8000_0000, @bitCast(@as(f32, 30)), @bitCast(@as(f32, 70)) };
+        try t.expectEqual(want, @as([4]u32, @bitCast(m.regs.v[2])));
+        try t.expectEqual(want_flags, m.regs.fpsr);
+    }
+}
+
+test "a64 jit: FCVTA preserves ties, saturation and exception flags" {
+    for ([_]u32{ 0x3eff_ffff, 0x3f00_0000, 0xbf00_0000, 0xc020_0000, 0x4020_0000, 0x4eff_ffff, 0x4f00_0000, 0x4f80_0000, 0x7f80_0001, 1 }) |bits| {
+        for ([_]u32{ 0x1e24_0020, 0x1e25_0020 }) |word| { // FCVTAS/U W0, S1
+            var m = try Machine.init(t.allocator);
+            defer m.deinit();
+            m.code(0x10000, &.{ word, svc });
+            m.regs.v[1] = bits;
+            m.regs.fpcr = c.FPCR_FZ | (2 << c.FPCR_RMODE_SHIFT);
+            const saved = m.regs;
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.runRef(100));
+            const expected = m.regs;
+            m.regs = saved;
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+            try t.expectEqual(expected.x[0], m.regs.x[0]);
+            try t.expectEqual(expected.fpsr, m.regs.fpsr);
+        }
+    }
+}
+
+test "a64 jit: conditional FP compare only signals on the taken arm" {
+    for ([_]u32{ 0, c.Z }) |initial| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x10000, &.{ 0x1e22_0435, svc }); // FCCMPE S1, S2, #5, EQ
+        m.regs.v[1] = 0x7fc0_0001;
+        m.regs.nzcv = initial;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        try t.expectEqual(if (initial == 0) @as(u32, 5 << 28) else c.C | c.V, m.regs.nzcv);
+        try t.expectEqual(if (initial == 0) @as(u32, 0) else c.FPSR_IOC, m.regs.fpsr);
+    }
+}
+
+test "a64 jit: exact widened integers and power-of-two scaling leave IXC clear" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    const words = [_]u32{ 0x4e21_d821, 0x4e22_cc20 }; // SCVTF V1.4S,V1.4S; FMLA V0.4S,V1.4S,V2.4S
+    m.code(0x10000, &.{ words[0], words[1], svc });
+    m.regs.v[1] = @bitCast([4]i32{ -32768, 0, 32767, 1 << 24 });
+    m.regs.v[2] = @bitCast([4]f32{ 1, -1, 2, 0.5 });
+    m.regs.fpcr = c.FPCR_FZ;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+    try t.expectEqual([4]f32{ -32768, 0, 65534, 1 << 23 }, @as([4]f32, @bitCast(m.regs.v[0])));
+    try t.expectEqual(@as(u32, 0), m.regs.fpsr);
+    if (jc.enabled and jc.fma_ok and kwemu.stats_on) {
+        const generic = &m.cpu.priv.stats.jit.gen_words;
+        for (words) |word| {
+            const key = @as(u64, word & 0xffff_fc00) | (1 << 32);
+            for (0..kwemu.gen_words_n) |entry| {
+                if (generic[3 * entry] == key) try t.expectEqual(@as(u64, 0), generic[3 * entry + 1]);
+            }
+        }
+    }
+}
+
+test "a64 jit: adjacent vector adds and multiply-adds match per-instruction rounding" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &.{
+        0x4e22_d423, // FADD V3.4S,V1.4S,V2.4S
+        0x6e23_d463, // FADDP V3.4S,V3.4S,V3.4S
+        0x4e22_cc23, // FMLA V3.4S,V1.4S,V2.4S
+        0x4e22_cc63, // FMLA V3.4S,V3.4S,V2.4S (uses an intermediate as a factor)
+        svc,
+    });
+    const initial = m.regs;
+    for ([_][4]u32{
+        .{ 0x2f80_0000, 0x4f7f_ffff, 0x8000_0000, 0x3f80_0001 },
+        .{ 0xaf80_0001, 0xaf80_0000, 0x3f7f_ffff, 0x8000_0000 },
+        .{ 0x2f7f_ffff, 0x4f80_0000, 1, 0x8000_0001 },
+        .{ 0x7f80_0001, 0x7f80_0000, 0xff7f_ffff, 0x7fc0_0001 },
+    }) |lanes| {
+        for ([_]u32{ 0, c.FPCR_FZ, c.FPCR_FZ | (1 << c.FPCR_RMODE_SHIFT) }) |fpcr| {
+            for ([_]u32{ 0, c.FPSR_IXC }) |fpsr| {
+                m.regs = initial;
+                m.regs.v[1] = @bitCast(lanes);
+                m.regs.v[2] = @bitCast([4]u32{ 0xaf80_0000, 0x2f80_0000, 0xbf7f_ffff, 0x8000_0000 });
+                m.regs.fpcr = fpcr;
+                m.regs.fpsr = fpsr;
+                const saved = m.regs;
+                try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.runRef(100));
+                const expected = m.regs;
+                m.regs = saved;
+                try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+                try t.expectEqual(expected.v, m.regs.v);
+                try t.expectEqual(expected.fpsr, m.regs.fpsr);
+            }
+        }
+    }
+}
+
+test "a64 jit: mixed-precision min/max retains exact register widths and FPSR" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &.{
+        0x1e22_c042, // FCVT D2,S2
+        0x1e22_c108, // FCVT D8,S8
+        0x1e68_7808, // FMINNM D8,D0,D8
+        0x1e62_6800, // FMAXNM D0,D0,D2
+        0x1e62_4108, // FCVT S8,D8
+        0x1e62_4002, // FCVT S2,D0 (D0 is also observable)
+        svc,
+    });
+    const initial = m.regs;
+    for ([_]u64{ 0, 1 << 63, 0xc021_0000_0000_0000, 0x3ff0_0000_0000_0001, 1, 0x7ff0_0000_0000_0000, 0x7ff0_0000_0000_0001 }) |d0| {
+        for ([_]u32{ 0, 0x8000_0000, 0x4280_0042, 1, 0x7f80_0001 }) |single| {
+            for ([_]u32{ 0, c.FPCR_FZ | c.FPCR_DN, 1 << c.FPCR_RMODE_SHIFT }) |fpcr| {
+                m.regs = initial;
+                m.regs.v[0] = d0;
+                m.regs.v[2] = single;
+                m.regs.v[8] = single ^ 0x8000_0000;
+                m.regs.fpcr = fpcr;
+                m.regs.fpsr = c.FPSR_DZC;
+                const saved = m.regs;
+                try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.runRef(100));
+                const expected = m.regs;
+                m.regs = saved;
+                try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+                try t.expectEqual(expected.v, m.regs.v);
+                try t.expectEqual(expected.fpsr, m.regs.fpsr);
+            }
+        }
+    }
+}
+
+test "a64 jit: exact FADDP cancellation with IXC clear ignores inactive lanes" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &.{ 0x2e22_d423, svc }); // FADDP V3.2S,V1.2S,V2.2S
+    m.regs.fpcr = c.FPCR_FZ;
+    m.regs.v[1] = @bitCast([4]u32{ 0xbf80_0000, 0x3f80_0000, 0x7f80_0001, 1 });
+    m.regs.v[2] = @bitCast([4]u32{ 0x8000_0000, 0x8000_0000, 1, 0x7f80_0001 });
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+    try t.expectEqual([4]u32{ 0, 0x8000_0000, 0, 0 }, @as([4]u32, @bitCast(m.regs.v[3])));
+    try t.expectEqual(@as(u32, 0), m.regs.fpsr);
+}
+
+test "a64 jit: grouped zero products preserve signs and exceptional factors" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &.{
+        0x4e22_cc23, // FMLA V3.4S,V1.4S,V2.4S
+        0x4ea2_cc24, // FMLS V4.4S,V1.4S,V2.4S
+        0x6e24_d465, // FADDP V5.4S,V3.4S,V4.4S
+        svc,
+    });
+    const initial = m.regs;
+    for ([_]u32{ 0x3f40_0000, 0xbf40_0000, 1, 0x7f80_0000, 0x7f80_0001 }) |factor| {
+        m.regs = initial;
+        m.regs.fpcr = c.FPCR_FZ;
+        m.regs.v[1] = @bitCast([4]u32{ 0, 0x8000_0000, 0x8000_0000, 0 });
+        m.regs.v[2] = @bitCast([_]u32{factor} ** 4);
+        m.regs.v[3] = m.regs.v[1];
+        const saved = m.regs;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.runRef(100));
+        const expected = m.regs;
+        m.regs = saved;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        try t.expectEqual(expected.v, m.regs.v);
+        try t.expectEqual(expected.fpsr, m.regs.fpsr);
     }
 }
 
@@ -142,14 +441,19 @@ test "a64 jit: two blocks on two pages that branch to each other form a region" 
     var budgets: [44]u64 = undefined;
     for (0..40) |i| budgets[i] = i + 1;
     budgets[40..].* = .{ 1000, 9999, 10000, 10001 };
-    for (budgets) |budget| {
+    // Without chaining and with it where the host offers it (`chainOut`
+    // counts the exits, and sends the one that grows the region to `run`).
+    for ([_]bool{ false, true }) |chain| for (budgets) |budget| {
         var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
         defer for (&ms) |*m| m.deinit();
         for (&ms) |*m| {
             m.code(0x20000, &.{ movz_x1_5, b(0x20004, 0x10000) });
             m.code(0x10000, &.{ movz_x0_1, movz_x2_3, b(0x10008, 0x20000) });
             for (0..3) |k| m.regs.x[k] = 0x1111 * (k + 7);
-            if (jc.enabled) m.cpu.priv.jit.grow_threshold = 1;
+            if (jc.enabled) {
+                m.cpu.priv.jit.grow_threshold = 1;
+                m.cpu.priv.jit.chain = chain and m.cpu.priv.jit.chain;
+            }
         }
         const kt = ms[0].run(budget);
         const kr = ms[1].runRef(budget);
@@ -162,7 +466,7 @@ test "a64 jit: two blocks on two pages that branch to each other form a region" 
             try t.expect(st.exit_grows >= 1);
             try t.expect(st.entries < 100);
         }
-    }
+    };
 }
 
 test "a64 jit: a flush asked for during a compile looks the block up again" {
@@ -236,7 +540,7 @@ test "a64 jit: nursery resets and the tenured ring keep running the right code" 
             // stays compiled across the nursery resets of later passes.
             const st = jitStats(&ms[0]);
             try t.expect(st.compiles <= 23);
-            try t.expect(st.entries >= 6 * 20);
+            if (!st.chain) try t.expect(st.entries >= 6 * 20);
         }
     }
 }
@@ -253,8 +557,694 @@ test "a64 jit: a block decoded again after a nursery reset goes on counting" {
     // after a reset: 5 passes charged in all, not just the last pass.
     const pc: u64 = 0x40000;
     const set = kwemu.blockSet(pc);
-    const blk = for (m.cpu.priv.blocks[set..][0..2]) |*x| {
+    const blk = for (m.cpu.priv.blocks[set..][0..kwemu.block_ways]) |*x| {
         if (x.pc == pc) break x;
     } else return error.TestUnexpectedResult;
     try t.expectEqual(@as(u32, 1000 - 5 * (chain_adds + 1)), blk.jx.st);
+}
+
+test "a64 jit: a host's compile cost raises the threshold of new blocks, one step at most" {
+    if (!jc.enabled) return error.SkipZigTest;
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    const st = &m.cpu.priv.jit;
+    const caps = st.caps;
+    const base = @import("kwemu_options").jit_threshold;
+    // The unit tests' host is eager: its threshold stays 1 whatever it says.
+    jc.costShift(st, 2);
+    try t.expectEqual(@as(u32, 1), st.threshold);
+    // A host that compiles at the threshold.
+    st.caps = caps & ~jc.cap_eager;
+    st.threshold = base;
+    jc.costShift(st, 0); // old hosts, the test host: nothing
+    try t.expectEqual(base, st.threshold);
+    jc.costShift(st, 2);
+    try t.expectEqual(base << 1, st.threshold);
+    jc.costShift(st, 9); // bounded by max_cost_shift
+    try t.expectEqual(base << jc.max_cost_shift, st.threshold);
+    jc.costShift(st, 1); // the built-in one again
+    try t.expectEqual(base, st.threshold);
+    jc.costShift(st, -1); // a failure says nothing
+    try t.expectEqual(base, st.threshold);
+    // A block decoded now counts down from the threshold in force.
+    jc.costShift(st, 2);
+    try t.expectEqual(base << 1, jc.newBlock(m.cpu).st);
+    st.caps = caps & ~jc.cap_available; // no JIT: never
+    st.threshold = jc.never;
+    jc.costShift(st, 2);
+    try t.expectEqual(jc.never, st.threshold);
+    st.caps = caps;
+    st.threshold = 1;
+}
+
+/// Four blocks on four pages in a loop, each a module of its own (regions of
+/// one member, no growth): A, B, C (which rings a doorbell when x5 = 1 by
+/// storing x5 at [x6]), D, back to A. Every transfer is between modules.
+fn modulesLoop(m: *Machine) void {
+    const addi_x0: u32 = 0x9100_0400; // add x0, x0, #1
+    const str_w5: u32 = 0xb900_00c5; // str w5, [x6]
+    for (0..4) |k| {
+        const va: u64 = 0x10000 + k * 0x1000;
+        const next: u64 = 0x10000 + ((k + 1) % 4) * 0x1000;
+        if (k == 2) m.code(va, &.{ str_w5, addi_x0, b(va + 8, next) }) else m.code(va, &.{ addi_x0, b(va + 4, next) });
+    }
+    m.mapData(0x40000, 1);
+    m.regs.x[6] = 0x40000;
+    m.regs.pc = 0x10000;
+    if (jc.enabled) {
+        m.cpu.priv.jit.region_max = 1;
+        m.cpu.priv.jit.grow_threshold = std.math.maxInt(u32);
+    }
+}
+
+test "a64 jit: modules entered by compiled code (chaining): budgets, interrupts" {
+    var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| modulesLoop(m);
+    const T = &ms[0];
+    const R = &ms[1];
+    try t.expectEqual(@as(u32, mach.EV_BUDGET), T.run(20000));
+    // Chaining: the loop stays in compiled code, `run` enters it about once
+    // per kw_run (cap_chain; else once per block).
+    if (jc.enabled and T.cpu.priv.jit.chain) {
+        const e0 = T.cpu.priv.jit.entries;
+        try t.expectEqual(@as(u32, mach.EV_BUDGET), T.run(20000));
+        try t.expect(T.cpu.priv.jit.entries - e0 < 10);
+    }
+    // Every budget ends exactly where the reference loop's does.
+    for (1..80) |budget| {
+        for (&ms) |*m| {
+            m.regs.pc = 0x10000;
+            m.regs.x[0] = 0;
+            m.cpu.icount = 0;
+        }
+        const et = T.run(budget);
+        const er = R.runRef(budget);
+        try t.expectEqual(er, et);
+        try t.expectEqual(R.cpu.icount, T.cpu.icount);
+        try t.expect(std.mem.eql(u8, std.mem.asBytes(&T.regs), std.mem.asBytes(&R.regs)));
+    }
+    // Open regions (room for members, the default growth threshold): the
+    // exits are counted towards growth in compiled code and still chained,
+    // apart from the few that grow a region.
+    // (T again: the machines of one test instance share its slots.)
+    if (jc.enabled and T.cpu.priv.jit.chain) {
+        T.cpu.resetCache();
+        T.cpu.flushAll();
+        T.regs.pc = 0x10000;
+        T.cpu.priv.jit.region_max = jc.max_members;
+        T.cpu.priv.jit.grow_threshold = 1000;
+        try t.expectEqual(@as(u32, mach.EV_BUDGET), T.run(20000));
+        const e0 = T.cpu.priv.jit.entries;
+        try t.expectEqual(@as(u32, mach.EV_BUDGET), T.run(20000));
+        try t.expect(T.cpu.priv.jit.entries - e0 < 40);
+        T.cpu.priv.jit.region_max = 1;
+        T.cpu.priv.jit.grow_threshold = std.math.maxInt(u32);
+    }
+    // A doorbell rung in C is seen before D runs: at D's start, after A, B
+    // and C (2 + 2 + 3 instructions), as the interpreter sees it at C's end.
+    const bell: *volatile u32 = @ptrCast(@alignCast(T.at(0x40000).ptr));
+    bell.* = 0;
+    T.cpu.irq_pending = bell;
+    T.regs.x[5] = 1;
+    T.regs.pc = 0x10000;
+    T.cpu.icount = 0;
+    try t.expectEqual(@as(u32, mach.EV_INTERRUPT), T.run(100000));
+    try t.expectEqual(@as(u64, 0x13000), T.regs.pc);
+    try t.expectEqual(@as(u64, 7), T.cpu.icount);
+    bell.* = 0;
+    T.cpu.irq_pending = null;
+}
+
+test "a64 jit: a million nested guest calls between modules keep the host stack flat" {
+    // A (0x10000): subs x0, x0, #1; b.eq D; bl B. B (0x20000): bl A. D:
+    // svc. Two million calls that never return, each into another module:
+    // with chaining every one is a tail call (no wasm frame stays behind),
+    // without it each returns to `run`. Either way the result is exact.
+    var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.code(0x10000, &.{ 0xf100_0400, 0x5400_0040, 0x9400_0000 | @as(u32, (0x20000 - 0x10008) >> 2), svc }); // b.eq +8
+        m.code(0x20000, &.{0x9400_0000 | (@as(u32, @truncate((0x10000 -% @as(u64, 0x20000)) >> 2)) & 0x3ff_ffff)});
+        m.regs.x[0] = 1_000_000;
+        m.regs.pc = 0x10000;
+        if (jc.enabled) {
+            m.cpu.priv.jit.region_max = 1;
+            m.cpu.priv.jit.grow_threshold = std.math.maxInt(u32);
+        }
+    }
+    const et = ms[0].run(1 << 40);
+    const er = ms[1].runRef(1 << 40);
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), er);
+    try t.expectEqual(er, et);
+    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+    if (jc.enabled and ms[0].cpu.priv.jit.chain) try t.expect(ms[0].cpu.priv.jit.entries < 100);
+}
+
+test "a64 jit: code a module stores into the next module's page runs at once (chaining)" {
+    // A (0x10000): str w5, [x6]; b B. B (0x20000, writable): movz x0, #1;
+    // svc. A's store into B's page goes to the interpreter (the write TLB
+    // marks code pages) and retires B's generation, so the transfer to B
+    // runs the new instruction, compiled or not.
+    const movz_x0_2: u32 = 0xd280_0040;
+    var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        const pb = m.frame();
+        @memcpy(m.bytes(pb)[0..8], std.mem.sliceAsBytes(&[_]u32{ movz_x0_1, svc }));
+        m.map(0x20000, pb, 2 | 4 | 8); // R W X
+        m.code(0x10000, &.{ 0xb900_00c5, b(0x10004, 0x20000) }); // str w5, [x6]
+        m.regs.x[6] = 0x20000;
+        if (jc.enabled) {
+            m.cpu.priv.jit.region_max = 1;
+            m.cpu.priv.jit.grow_threshold = std.math.maxInt(u32);
+        }
+    }
+    for (0..40) |i| {
+        for (&ms) |*m| {
+            m.regs.x[5] = if (i < 30) movz_x0_1 else if (i % 2 == 0) movz_x0_2 else movz_x0_7;
+            m.regs.x[0] = 0;
+            m.regs.pc = 0x10000;
+            m.cpu.icount = 0;
+        }
+        const et = ms[0].run(1000);
+        const er = ms[1].runRef(1000);
+        try t.expectEqual(er, et);
+        try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+        try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+        try t.expectEqual(@as(u64, if (i < 30) 1 else if (i % 2 == 0) 2 else 7), ms[0].regs.x[0]);
+    }
+}
+
+test "a64 jit: LD2-4/ST2-4 24-byte, register wrap past V31, post-index and .1D illegal" {
+    // LD3 {v30.8b, v31.8b, v0.8b}, [x0], #24 (24 bytes, wraps past V31, zeroes high halves)
+    // ST3 {v30.8b, v31.8b, v0.8b}, [x1], x2
+    // LD4 {v30.4s, v31.4s, v0.4s, v1.4s}, [x3], #64 (64 bytes, wraps past V31)
+    // ST4 {v30.4s, v31.4s, v0.4s, v1.4s}, [x4]
+    const ld3_wrap_post: u32 = 0x0cdf_401e; // Q=0 L=1 post=1 Rm=31 opcode=0100 size=00 Rn=0 Rt=30
+    const st3_wrap_reg: u32 = 0x0c82_403e; // Q=0 L=0 post=1 Rm=2  opcode=0100 size=00 Rn=1 Rt=30
+    const ld4_wrap_post: u32 = 0x4cdf_087e; // Q=1 L=1 post=1 Rm=31 opcode=0000 size=10 Rn=3 Rt=30
+    const st4_wrap: u32 = 0x4c00_089e; // Q=1 L=0 post=0 Rm=0  opcode=0000 size=10 Rn=4 Rt=30
+    {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        var pas: [2]u64 = undefined;
+        for (&ms, 0..) |*m, mi| {
+            const pa = m.frame();
+            pas[mi] = pa;
+            m.map(0x40000, pa, 2 | 4); // R W
+            m.code(0x10000, &.{ ld3_wrap_post, st3_wrap_reg, ld4_wrap_post, st4_wrap, svc });
+            const page = m.bytes(pa);
+            for (0..128) |i| page[i] = @truncate(i * 3 + 7);
+            m.regs.x[0] = 0x40000;
+            m.regs.x[1] = 0x40100;
+            m.regs.x[2] = 24;
+            m.regs.x[3] = 0x40020;
+            m.regs.x[4] = 0x40200;
+            m.regs.v[30] = ~@as(u128, 0);
+            m.regs.v[31] = ~@as(u128, 0);
+            m.regs.v[0] = ~@as(u128, 0);
+            m.regs.v[1] = ~@as(u128, 0);
+            // A warm data TLB, so that the ops run compiled: from a cold
+            // one the first hands back and the rest run in the tier.
+            m.cpu.probe(0x40000, .read) catch unreachable;
+            m.cpu.probe(0x40000, .write) catch unreachable;
+        }
+        try t.expectEqual(ms[1].runRef(100), ms[0].run(100));
+        try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+        try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+        try t.expect(std.mem.eql(u8, ms[0].bytes(pas[0]), ms[1].bytes(pas[1])));
+    }
+
+    // LD2 {v0.1d, v1.1d}, [x0] (Q=0, size=3) is illegal and must raise EV_ILLEGAL.
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.mapData(0x40000, 1);
+    m.regs.x[0] = 0x40000;
+    m.code(0x10000, &.{ 0x0c40_8c00, svc });
+    try t.expectEqual(@as(u32, mach.EV_ILLEGAL), m.run(100));
+}
+
+/// SVC #imm16.
+fn svcImm(imm: u16) u32 {
+    return 0xd400_0001 | (@as(u32, imm) << 5);
+}
+
+/// Two machines, kw_run (`ms[0]`) and the reference loop, on the same code:
+/// `p0` at 0x10000, `p1` at 0x20000 (the rest of both pages `fill`).
+const TrapPair = struct {
+    ms: [2]Machine,
+
+    fn init(p0: []const u32, p1: []const u32, fill: u32) !TrapPair {
+        var p: TrapPair = .{ .ms = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) } };
+        for (&p.ms) |*m| {
+            for ([_]u64{ 0x10000, 0x20000 }, [_][]const u32{ p0, p1 }) |va, w| {
+                const pa = m.frame();
+                const words: []align(1) u32 = std.mem.bytesAsSlice(u32, m.bytes(pa));
+                @memset(words, fill);
+                @memcpy(words[0..w.len], w);
+                m.map(va, pa, 2 | 8); // R X
+            }
+            m.regs.pc = 0x10000;
+            // Regions grow along the first exit towards another block.
+            if (jc.enabled) m.cpu.priv.jit.grow_threshold = 1;
+            // What the trap path must overwrite (the reference sets it).
+            m.cpu.priv.hart.trap = .interrupt;
+        }
+        return p;
+    }
+    fn deinit(p: *TrapPair) void {
+        for (&p.ms) |*m| m.deinit();
+    }
+    /// Both run on from where they stopped; event, icount, every register
+    /// (pc too), the event's fields and Hart.trap/trap_val must match.
+    fn go(p: *TrapPair) !u32 {
+        const T = &p.ms[0];
+        const Rf = &p.ms[1];
+        const et = T.run(1000);
+        const er = Rf.runRef(1000);
+        var bad = et != er or T.cpu.icount != Rf.cpu.icount or !std.mem.eql(u8, std.mem.asBytes(&T.regs), std.mem.asBytes(&Rf.regs));
+        if (!std.mem.eql(u8, std.mem.asBytes(&T.cpu.ev), std.mem.asBytes(&Rf.cpu.ev))) bad = true;
+        if (T.cpu.priv.hart.trap != Rf.cpu.priv.hart.trap or T.cpu.priv.hart.trap_val != Rf.cpu.priv.hart.trap_val) bad = true;
+        if (bad) {
+            std.debug.print("kw_run event {d} icount {d} pc 0x{x} ev {any} trap {any}, reference {d} icount {d} pc 0x{x} ev {any} trap {any}\n", .{
+                et, T.cpu.icount, T.regs.pc, T.cpu.ev, T.cpu.priv.hart.trap, er, Rf.cpu.icount, Rf.regs.pc, Rf.cpu.ev, Rf.cpu.priv.hart.trap,
+            });
+            return error.TestUnexpectedResult;
+        }
+        return et;
+    }
+};
+
+test "a64 jit: SVC in compiled code leaves with the reference's state, without a call or a hand-back" {
+    const cmp_x0_x1: u32 = 0xeb01_001f; // subs xzr, x0, x1: lazy NZCV at the exit
+    const frecpe_d1_d2: u32 = 0x5ee1_d841; // a call of the interpreter: stale locals
+    const movi_v3: u32 = 0x6f07_e7e3; // movi v3.2d, #0xff..ff
+    const add_x0_1: u32 = 0x9100_0400; // add x0, x0, #1
+    const cbz_x9_8: u32 = 0xb400_0049; // cbz x9, . + 8
+    for ([_]u16{ 0, 1, 0x1234, 0xffff }) |imm| {
+        const s = svcImm(imm);
+        const Shape = struct { p0: []const u32, p1: []const u32 = &.{}, rounds: u32 = 3, x9: bool = false };
+        const shapes = [_]Shape{
+            // the last instruction of a block, after lazy flags, a call and a V write
+            .{ .p0 = &.{ movz_x0_1, movz_x1_5, cmp_x0_x1, frecpe_d1_d2, movi_v3, s } },
+            .{ .p0 = &.{ movz_x0_7, frecpe_d1_d2, s } },
+            .{ .p0 = &.{ movz_x0_1, movz_x1_5, cmp_x0_x1, s } },
+            // first in a block (the entry is the SVC)
+            .{ .p0 = &.{s} },
+            // a branch target in the same page: the side exit's target joins
+            // the region, so the SVC is first in a region member
+            .{ .p0 = &.{ cbz_x9_8, movz_x2_3, s }, .rounds = 6, .x9 = true },
+            // first in a block on another page (region across pages, chaining)
+            .{ .p0 = &.{ movz_x0_1, b(0x10004, 0x20000) }, .p1 = &.{s} },
+            // in a loop, entered again after each syscall: L: add; svc; b L
+            .{ .p0 = &.{ add_x0_1, s, b(0x10008, 0x10000) }, .rounds = 40 },
+        };
+        for (shapes) |sh| {
+            var p = try TrapPair.init(sh.p0, sh.p1, svc);
+            defer p.deinit();
+            for (0..sh.rounds) |r| {
+                if (sh.x9) for (&p.ms) |*m| {
+                    m.regs.x[9] = r & 1;
+                };
+                try t.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go());
+            }
+            if (jc.enabled) {
+                const st = jitStats(&p.ms[0]);
+                try t.expect(st.entries >= 1);
+                // A call of the interpreter for the SVC returned "not
+                // executed" and handed it back; none is left.
+                try t.expectEqual(@as(u64, 0), st.handbacks);
+            }
+        }
+    }
+}
+
+test "a64 jit: BRK, HVC, UDF and unallocated words in compiled code are handed back" {
+    const words = [_]u32{
+        0xd420_7d00, // brk #0x3e8
+        0xd43f_ffe0, // brk #0xffff
+        0xd400_0002, // hvc #0
+        0xd400_0003, // smc #0
+        0xd440_0000, // hlt #0
+        0xd4a0_0001, // dcps1
+        0xd4e0_0000, // reserved in exception generation
+        0xd420_0001, // SVC's LL with BRK's opc: unallocated
+        0xd400_0005, // SVC's LL with op2 = 1: unallocated
+        0xd440_0001, // SVC's LL with HLT's opc: unallocated
+
+        0x0000_0000, // udf #0
+        0x0400_1234, // unallocated (SME space)
+        0x2500_0000, // SVE
+    };
+    for (words) |w| {
+        for ([_][]const u32{ &.{ movz_x0_1, movz_x1_5, w }, &.{w} }) |p0| {
+            var p = try TrapPair.init(p0, &.{}, svc);
+            defer p.deinit();
+            const ev = try p.go();
+            try t.expect(ev == mach.EV_BREAKPOINT or ev == mach.EV_ILLEGAL);
+            if (jc.enabled) {
+                const st = jitStats(&p.ms[0]);
+                try t.expect(st.entries >= 1);
+                try t.expect(st.handbacks >= 1);
+            }
+        }
+    }
+}
+
+test "a64 jit: vector loads across a page end run on in compiled code, a fault still hands back" {
+    const words = [_]u32{
+        0x3dc0_00a0, // ldr q0, [x5]
+        0xad40_08c1, // ldp q1, q2, [x6]
+        0xfd40_00e3, // ldr d3, [x7]
+        0x4c40_a0a4, // ld1 {v4.16b, v5.16b}, [x5]
+        0x7d40_0128, // ldr h8, [x9]
+        svc,
+    };
+    // Both pages mapped: every load straddles, none is handed back.
+    // Second page unmapped: the first load faults as in the reference.
+    for ([_]usize{ 2, 1 }) |pages| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.mapData(0x40000, pages);
+            for (0..pages * 4096) |i| m.at(0x40000 + i)[0] = @truncate(i *% 7 +% 3);
+            m.regs.x[5] = 0x40ff8;
+            m.regs.x[6] = 0x40ff0;
+            m.regs.x[7] = 0x40ffc;
+            m.regs.x[9] = 0x40fff;
+            m.code(0x10000, &words);
+        }
+        for (0..3) |_| {
+            for (&ms) |*m| m.regs.pc = 0x10000;
+            const et = ms[0].run(100);
+            const er = ms[1].runRef(100);
+            try t.expectEqual(er, et);
+            try t.expectEqual(if (pages == 2) @as(u32, mach.EV_SYSCALL) else et, et);
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+            try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+        }
+        if (jc.enabled) {
+            const st = jitStats(&ms[0]);
+            try t.expect(st.entries >= 1);
+            if (pages == 2) try t.expectEqual(@as(u64, 0), st.handbacks) else try t.expect(st.handbacks >= 1);
+        }
+    }
+}
+
+test "a64 jit: checkedEntry stop must not inherit previous member's pending AES state" {
+    if (!jc.enabled or !jc.simd_ok) return error.SkipZigTest;
+
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    const saved_table = jc.table_ok;
+    jc.table_ok = false;
+    defer jc.table_ok = saved_table;
+    m.cpu.priv.jit.caps &= ~(jc.cap_table | jc.cap_v2 | jc.cap_chain);
+    m.cpu.priv.jit.chain = false;
+
+    const aese_v0_v1: u32 = 0x4e28_4820; // aese v0.16b, v1.16b
+    const msr_fpsr_x0: u32 = 0xd51b_4420; // generic, unsupported without cap_table
+    const add_x0_1: u32 = 0x9100_0400; // add x0, x0, #1
+    const add_x1_1: u32 = 0x9100_0421; // add x1, x1, #1
+    m.code(0x10000, &.{ aese_v0_v1, msr_fpsr_x0, b(0x10008, 0x20000) });
+    m.code(0x20000, &.{ add_x0_1, b(0x20004, 0x30000) });
+    m.code(0x30000, &.{ add_x1_1, b(0x30004, 0x20000) });
+
+    // Pre-decode targets so 0x10000 compiles all three blocks into one region:
+    // member 0 ends in a hand-back right after AESE (leaving vec.pend = 0),
+    // immediately followed by member 1's checkedEntry.
+    _ = try m.cpu.lookupIn(tier.Blocks, 0x20000);
+    _ = try m.cpu.lookupIn(tier.Blocks, 0x30000);
+    m.regs.pc = 0x10000;
+    try t.expectEqual(@as(u32, mach.EV_BUDGET), m.run(3));
+    const st = jitStats(&m);
+    try t.expectEqual(@as(u64, 1), st.compiles);
+    try t.expectEqual(@as(u64, 3), st.members_total);
+
+    // Enter member 2 with exact budget 2: it retires its 2 ops and transfers
+    // to member 1's checkedEntry, which stops on jl == 0. Member 0 never ran
+    // in this call, so V0 must be untouched.
+    const sentinel: u128 = 0x11223344_55667788_99aabbcc_ddeeff00;
+    m.regs.pc = 0x30000;
+    m.regs.v[0] = sentinel;
+    try t.expectEqual(@as(u32, mach.EV_BUDGET), m.run(2));
+    try t.expectEqual(@as(u64, 0x20000), m.regs.pc);
+    try t.expectEqual(sentinel, m.regs.v[0]);
+}
+
+test "a64 jit: scalar FP loads zero upper lanes and FMADD ignores upper lanes" {
+    const ldr_s0_x0: u32 = 0xbd40_0000;
+    const ldr_d0_x0: u32 = 0xfd40_0000;
+    for ([_]u32{ ldr_s0_x0, ldr_d0_x0 }) |word| {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.mapData(0x40000, 1);
+            @memcpy(m.at(0x40000)[0..8], &std.mem.toBytes(@as(f64, -3.25)));
+            m.code(0x10000, &.{ word, svc });
+            m.regs.x[0] = 0x40000;
+            m.regs.v[0] = ~@as(u128, 0);
+            m.cpu.probe(0x40000, .read) catch unreachable;
+        }
+        try t.expectEqual(ms[1].runRef(100), ms[0].run(100));
+        try t.expectEqual(ms[1].regs.v[0], ms[0].regs.v[0]);
+        if (jc.enabled) try t.expect(jitStats(&ms[0]).compiles >= 1);
+    }
+
+    const fmadd_s0: u32 = 0x1f02_0c20;
+    const fmsub_s0: u32 = 0x1f02_8c20;
+    const fnmadd_s0: u32 = 0x1f22_0c20;
+    const fnmsub_s0: u32 = 0x1f22_8c20;
+    const fmadd_d0: u32 = 0x1f42_0c20;
+    const fmsub_d0: u32 = 0x1f42_8c20;
+    const fnmadd_d0: u32 = 0x1f62_0c20;
+    const fnmsub_d0: u32 = 0x1f62_8c20;
+    const fma_cases = [_]struct { word: u32, dbl: bool }{
+        .{ .word = fmadd_s0, .dbl = false },
+        .{ .word = fmsub_s0, .dbl = false },
+        .{ .word = fnmadd_s0, .dbl = false },
+        .{ .word = fnmsub_s0, .dbl = false },
+        .{ .word = fmadd_d0, .dbl = true },
+        .{ .word = fmsub_d0, .dbl = true },
+        .{ .word = fnmadd_d0, .dbl = true },
+        .{ .word = fnmsub_d0, .dbl = true },
+    };
+    for (fma_cases) |case| {
+        for ([_]u32{ 0, c.FPSR_IXC }) |fpsr| {
+            var m = try Machine.init(t.allocator);
+            defer m.deinit();
+            m.code(0x10000, &.{ case.word, svc });
+            m.regs.fpsr = fpsr;
+            if (case.dbl) {
+                const sNaN: u128 = 0x7ff0_0000_0000_0001;
+                m.regs.v[1] = (sNaN << 64) | @as(u64, @bitCast(@as(f64, 1.5)));
+                m.regs.v[2] = (@as(u128, 1) << 64) | @as(u64, @bitCast(@as(f64, -2.25)));
+                m.regs.v[3] = (@as(u128, 0xfff8_0000_0000_0001) << 64) | @as(u64, @bitCast(@as(f64, 0.75)));
+            } else {
+                m.regs.v[1] = (@as(u128, 0x7f80_0001) << 96) | (@as(u128, 1) << 32) | @as(u32, @bitCast(@as(f32, 1.5)));
+                m.regs.v[2] = (@as(u128, 0xffc0_0001) << 96) | @as(u32, @bitCast(@as(f32, -2.25)));
+                m.regs.v[3] = (@as(u128, 0x7fff_ffff) << 64) | @as(u32, @bitCast(@as(f32, 0.75)));
+            }
+            const saved = m.regs;
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.runRef(100));
+            const expected = m.regs;
+            m.regs = saved;
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+            try t.expectEqual(expected.v[0], m.regs.v[0]);
+            try t.expectEqual(expected.fpsr, m.regs.fpsr);
+            if (jc.enabled) try t.expect(jitStats(&m).compiles >= 1);
+        }
+    }
+}
+
+test "a64 jit: scalar FP lane stores and double fmaFused zero high lane" {
+    {
+        const store_prog = [_]u32{
+            0x2d01_0400, // stp s0, s1, [x0, #8]
+            0xbd00_1001, // str s1, [x0, #16]
+            0xfd00_0c02, // str d2, [x0, #24]
+            0xbc22_6800, // str s0, [x0, x2]
+            0xfc22_7802, // str d2, [x0, x2, lsl #3]
+            0xfc01_0423, // str d3, [x1], #16
+            0xbc1f_cc21, // str s1, [x1, #-4]!
+            0x6d81_0c22, // stp d2, d3, [x1, #16]!
+            svc,
+        };
+        var sms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&sms) |*m| m.deinit();
+        for (&sms) |*m| {
+            m.mapData(0x20000, 1);
+            m.code(0x10000, &store_prog);
+            m.regs.x[0] = 0x20000;
+            m.regs.x[1] = 0x20040;
+            m.regs.x[2] = 4;
+            m.regs.v[0] = (@as(u128, 0xaaaa_bbbb_cccc_dddd) << 64) | 0x1111_2222_3f80_0000;
+            m.regs.v[1] = (@as(u128, 0x5555_6666_7777_8888) << 64) | 0x3333_4444_4000_0000;
+            m.regs.v[2] = (@as(u128, 0xdead_beef_cafe_babe) << 64) | 0x4009_21fb_5444_2d18;
+            m.regs.v[3] = (@as(u128, 0x9999_0000_1111_2222) << 64) | 0xc014_0000_0000_0000;
+        }
+        try t.expectEqual(sms[1].runRef(100), sms[0].run(100));
+        try t.expectEqualSlices(u8, sms[1].at(0x20000)[0..0x80], sms[0].at(0x20000)[0..0x80]);
+        try t.expectEqualSlices(u8, std.mem.asBytes(&sms[1].regs), std.mem.asBytes(&sms[0].regs));
+    }
+
+    const fma_prog = [_]u32{
+        0x1f42_0c20, // fmadd  d0, d1, d2, d3
+        0x1f42_8c24, // fmsub  d4, d1, d2, d3
+        0x1f62_0c25, // fnmadd d5, d1, d2, d3
+        0x1f62_8c26, // fnmsub d6, d1, d2, d3
+        svc,
+    };
+    const FmaCase = struct { d1: u64, d2: u64, d3: u64, fpsr: u32, fpcr: u32 };
+    const cases = [_]FmaCase{
+        .{ .d1 = @bitCast(@as(f64, 1.5)), .d2 = @bitCast(@as(f64, 2.25)), .d3 = @bitCast(@as(f64, -0.5)), .fpsr = c.FPSR_IXC, .fpcr = 0 },
+        .{ .d1 = @bitCast(@as(f64, 0.0)), .d2 = @bitCast(@as(f64, 3.5)), .d3 = @bitCast(@as(f64, -0.0)), .fpsr = c.FPSR_IXC, .fpcr = 0 },
+        .{ .d1 = @bitCast(@as(f64, 1.0 + 1e-16)), .d2 = @bitCast(@as(f64, 1.0 - 1e-16)), .d3 = @bitCast(@as(f64, 0.25)), .fpsr = 0, .fpcr = c.FPCR_FZ },
+        .{ .d1 = 0x7ff8_0000_0000_0001, .d2 = @bitCast(@as(f64, 2.0)), .d3 = @bitCast(@as(f64, 1.0)), .fpsr = c.FPSR_IXC, .fpcr = 0 },
+    };
+    for (cases) |fc| {
+        var fms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&fms) |*m| m.deinit();
+        const hi: u128 = @as(u128, 0xfeed_face_caf0_beef) << 64;
+        for (&fms) |*m| {
+            m.code(0x10000, &fma_prog);
+            m.regs.fpsr = fc.fpsr;
+            m.regs.fpcr = fc.fpcr;
+            m.regs.v[1] = hi | fc.d1;
+            m.regs.v[2] = hi | fc.d2;
+            m.regs.v[3] = hi | fc.d3;
+            for ([_]usize{ 0, 4, 5, 6 }) |r| m.regs.v[r] = hi | 0x3ff0_0000_0000_0000;
+        }
+        try t.expectEqual(fms[1].runRef(100), fms[0].run(100));
+        try t.expectEqual(fms[1].regs.fpsr, fms[0].regs.fpsr);
+        try t.expectEqualSlices(u128, fms[1].regs.v[0..8], fms[0].regs.v[0..8]);
+    }
+}
+
+test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores match the interpreter" {
+    // Loads (S and D; immediate, register, post- and pre-index), FADD, FSUB,
+    // FMUL, FNMUL, FDIV, FSQRT, the four FMAs, FMULX, FRECPS, FRSQRTS (scalar,
+    // vector, by element), stores (STR, STP; every addressing form), with Vd
+    // aliasing Vn, Vm and Va, and v20 a Q register whose upper lanes reach
+    // scalar FMAs and FADD as operands.
+    const prog = [_]u32{
+        0xfd40_0001, // ldr d1, [x0]
+        0xfd40_0402, // ldr d2, [x0, #0x8]
+        0xfd40_0803, // ldr d3, [x0, #0x10]
+        0xbd40_1804, // ldr s4, [x0, #0x18]
+        0xbd40_1c05, // ldr s5, [x0, #0x1c]
+        0xfc62_7817, // ldr d23, [x0, x2, lsl #3]
+        0xbc40_4478, // ldr s24, [x3], #0x4
+        0xfc40_4c79, // ldr d25, [x3, #0x4]!
+        0x1e62_2820, // fadd d0, d1, d2
+        0x1e63_0806, // fmul d6, d0, d3
+        0x1e61_88c6, // fnmul d6, d6, d1
+        0x1e62_18c7, // fdiv d7, d6, d2
+        0x1e61_c028, // fsqrt d8, d1
+        0x1f42_00e9, // fmadd d9, d7, d2, d0
+        0x1f63_a529, // fnmsub d9, d9, d3, d9
+        0x1f41_8a9a, // fmsub d26, d20, d1, d2
+        0x1f74_0c3b, // fnmadd d27, d1, d20, d3
+        0x1e25_388a, // fsub s10, s4, s5
+        0x1e24_894b, // fnmul s11, s10, s4
+        0x1f05_116c, // fmadd s12, s11, s5, s4
+        0x1f24_169c, // fnmadd s28, s20, s4, s5
+        0x1e21_c08d, // fsqrt s13, s4
+        0x1e25_1884, // fdiv s4, s4, s5
+        0x1e24_2a96, // fadd s22, s20, s4
+        0x1e61_883d, // fnmul d29, d1, d1
+        0x5e62_dc2e, // fmulx d14, d1, d2
+        0x5e62_fc2f, // frecps d15, d1, d2
+        0x5ea5_fc90, // frsqrts s16, s4, s5
+        0x4e62_dc31, // fmulx v17.2d, v1.2d, v2.2d
+        0x4e25_fc92, // frecps v18.4s, v4.4s, v5.4s
+        0x0ea5_ff13, // frsqrts v19.2s, v24.2s, v5.2s
+        0x7f85_909e, // fmulx s30, s4, v5.s[0]
+        0x6f8c_909f, // fmulx v31.4s, v4.4s, v12.s[0]
+        0x1e79_3ae1, // fsub d1, d23, d25
+        0x1e2d_0b05, // fmul s5, s24, s13
+        0x6c81_2420, // stp d0, d9, [x1], #0x10
+        0xbc00_4c2c, // str s12, [x1, #0x4]!
+        0xfd00_0426, // str d6, [x1, #0x8]
+        0x2d02_2c24, // stp s4, s11, [x1, #0x10]
+        0xfd00_0c2e, // str d14, [x1, #0x18]
+        0xbc22_7830, // str s16, [x1, x2, lsl #2]
+        0x6d82_7421, // stp d1, d29, [x1, #0x20]!
+        0xbd00_1025, // str s5, [x1, #0x10]
+        0xfd00_0c3b, // str d27, [x1, #0x18]
+        0x3d80_0831, // str q17, [x1, #0x20]
+        svc,
+    };
+    const ed = [_]u64{
+        0,                     0x8000_0000_0000_0000, 0x3ff0_0000_0000_0000, 0xbff8_0000_0000_0000,
+        0x4000_0000_0000_0000, 0x7ff0_0000_0000_0000, 0xfff0_0000_0000_0000, 0x7ff8_0000_0000_0001,
+        0x7ff0_0000_0000_0001, 1,                     0x000f_ffff_ffff_ffff, 0x0010_0000_0000_0000,
+        0x7fef_ffff_ffff_ffff, 0x3fb9_9999_9999_999a, 0xc00c_cccc_cccc_cccd, 0x3fe0_0000_0000_0001,
+    };
+    const es = [_]u32{
+        0,           0x8000_0000, 0x3f80_0000, 0xbfc0_0000, 0x4000_0000, 0x7f80_0000, 0xff80_0000, 0x7fc0_0001,
+        0x7f80_0001, 1,           0x007f_ffff, 0x0080_0000, 0x7f7f_ffff, 0x3dcc_cccd, 0xc066_6666, 0x3f00_0001,
+    };
+    const fpcrs = [_]u32{ 0, c.FPCR_FZ, 3 << 22, 1 << 25 };
+    var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.mapData(0x40000, 1);
+        m.code(0x10000, &prog);
+    }
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const r = prng.random();
+    for (0..600) |round| {
+        // Mostly random normal numbers (the hot paths), else edge values.
+        var d: [5]u64 = undefined;
+        var s: [4]u32 = undefined;
+        for (&d) |*x| x.* = if (r.uintLessThan(u8, 3) != 0)
+            @bitCast(@as(f64, (r.float(f64) * 8 - 4)) * std.math.pow(f64, 2, @floatFromInt(r.intRangeAtMost(i32, -8, 8))))
+        else
+            ed[r.uintLessThan(usize, ed.len)];
+        for (&s) |*x| x.* = if (r.uintLessThan(u8, 3) != 0)
+            @bitCast(@as(f32, @floatCast(r.float(f64) * 8 - 4)))
+        else
+            es[r.uintLessThan(usize, es.len)];
+        const fpcr = fpcrs[round % fpcrs.len];
+        const fpsr: u32 = if ((round / fpcrs.len) % 2 == 0) c.FPSR_IXC else 0;
+        // Single: random bits 32..127; double: random bits 64..127.
+        const v20: u128 = if (r.boolean())
+            (@as(u128, r.int(u96)) << 32) | s[3]
+        else
+            (@as(u128, r.int(u64)) << 64) | d[4];
+        for (&ms) |*m| {
+            const mem = m.at(0x40000);
+            @memset(mem[0..0x200], 0xa5);
+            @memcpy(mem[0..8], std.mem.asBytes(&d[0]));
+            @memcpy(mem[8..16], std.mem.asBytes(&d[1]));
+            @memcpy(mem[16..24], std.mem.asBytes(&d[2]));
+            @memcpy(mem[24..28], std.mem.asBytes(&s[0]));
+            @memcpy(mem[28..32], std.mem.asBytes(&s[1]));
+            @memcpy(mem[40..48], std.mem.asBytes(&d[3]));
+            @memcpy(mem[0x40..0x44], std.mem.asBytes(&s[2]));
+            @memcpy(mem[0x48..0x50], std.mem.asBytes(&d[4]));
+            m.regs.pc = 0x10000;
+            m.regs.x[0] = 0x40000;
+            m.regs.x[1] = 0x40100;
+            m.regs.x[2] = 5;
+            m.regs.x[3] = 0x40040;
+            for (&m.regs.v, 0..) |*v, i| v.* = ~@as(u128, 0) / 0xff * @as(u128, @intCast(i + 1));
+            m.regs.v[20] = v20;
+            m.regs.fpcr = fpcr;
+            m.regs.fpsr = fpsr;
+        }
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ms[1].runRef(1000));
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ms[0].run(1000));
+        try t.expectEqualSlices(u8, ms[1].at(0x40000)[0..0x200], ms[0].at(0x40000)[0..0x200]);
+        try t.expectEqual(ms[1].regs.fpsr, ms[0].regs.fpsr);
+        try t.expectEqualSlices(u64, ms[1].regs.x[0..4], ms[0].regs.x[0..4]);
+        for (0..32) |i| if (ms[1].regs.v[i] != ms[0].regs.v[i]) {
+            std.debug.print("round {d} fpcr {x} fpsr {x}: v{d} {x:0>32} (ref {x:0>32})\n", .{ round, fpcr, fpsr, i, ms[0].regs.v[i], ms[1].regs.v[i] });
+            return error.TestUnexpectedResult;
+        };
+    }
+    if (jc.enabled) try t.expect(jitStats(&ms[0]).compiles >= 1);
 }

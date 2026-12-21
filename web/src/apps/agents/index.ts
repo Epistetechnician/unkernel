@@ -9,6 +9,7 @@ import fx from "./fx.ts";
 import fxLocal from "./fx-local.ts";
 import llama from "./llama.ts";
 import ollama from "./ollama.ts";
+import opencode from "./opencode.ts";
 import spatel from "./spatel.ts";
 
 export default defineGroup({
@@ -16,4 +17,4 @@ export default defineGroup({
 	// A four-pointed spark with a small one beside it.
 	icon: { svg: '<path fill="currentColor" d="M10 3c.6 3.9 2.1 5.4 6 6-3.9.6-5.4 2.1-6 6-.6-3.9-2.1-5.4-6-6 3.9-.6 5.4-2.1 6-6Zm8 10c.3 1.95 1.05 2.7 3 3-1.95.3-2.7 1.05-3 3-.3-1.95-1.05-2.7-3-3 1.95-.3 2.7-1.05 3-3Z"/>' },
 	colors: ["#dfd0b2", "#262118"],
-}, [spatel, fx, fxLocal, claude, llama, ollama]);
+}, [spatel, fx, fxLocal, claude, opencode, llama, ollama]);

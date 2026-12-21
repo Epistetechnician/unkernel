@@ -3,15 +3,17 @@
 // NetStack backend wrapper that answers plain-HTTP connections to chosen
 // host names with the host's fetch() instead of the inner backend: a
 // minimal HTTP/1.1 server per connection (GET and HEAD, keep-alive with
-// pipelining, answered strictly in order). Everything else goes to the
-// inner backend.
+// pipelining, answered strictly in order). A string route fetches up to
+// PREFETCH pipelined requests at once. Everything else goes to the inner
+// backend.
 //
 //   fetchRoutes(inner, { "example.org": "https://cors.example/base" })
 //
 // A routed name resolves to a reserved address of 198.51.100.0/24
 // (TEST-NET-2: outside Wisp's 198.18.0.0/15 and the guest's 10.0.2.0/24,
 // and passed through by NetStack.backendHost()). A connection to it on port
-// 80 is served here; on another port it is refused, and so is UDP to it.
+// 80 is served here; on another port it goes to the inner backend by name
+// (https to the real host), or is refused without one. UDP to it is refused.
 // UDP to anything else goes to the inner backend's udp(), if it has one.
 //
 // A string route rewrites the URL's prefix (http://HOST/path?q becomes
@@ -42,6 +44,14 @@ const HOP_HEADERS = new Set(["host", "connection", "keep-alive", "transfer-encod
 const ROUTE_BASE = (198 << 24 | 51 << 16 | 100 << 8) >>> 0;
 const MAX_ROUTES = 254;
 const MAX_HEAD = 16 * 1024;
+/**
+ * Pipelined requests of a string route fetched at once, the one being
+ * answered included: the later ones wait for their fetch's answer while
+ * the earlier bodies stream, so their round trips overlap (apt pipelines
+ * a package list's downloads on one connection). Their bodies are read
+ * only in turn, so the fetch's own backpressure bounds what they hold.
+ */
+const PREFETCH = 4;
 const REASONS: Record<number, string> = {
 	200: "OK", 204: "No Content", 206: "Partial Content", 301: "Moved Permanently", 302: "Found", 304: "Not Modified",
 	400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 416: "Range Not Satisfiable",
@@ -61,6 +71,9 @@ interface Req {
 	close: boolean;
 	/** Answer this status without fetching (a bad request). */
 	status?: number;
+	/** Its fetch, once started (prefetch), and what aborts it. */
+	pending?: Promise<Response>;
+	ctl?: AbortController;
 }
 
 /** A refused connection: onClose with an error, asynchronously. */
@@ -110,11 +123,11 @@ export function fetchRoutes(inner: NetBackend | undefined, routes: Record<string
 	const conns = new Set<() => void>();
 	const innerPing = inner?.ping?.bind(inner);
 
-	function fetchFor(host: string, route: FetchRoute, req: Req, signal: AbortSignal): Promise<Response> {
+	async function fetchFor(host: string, route: FetchRoute, req: Req, signal: AbortSignal): Promise<Response> {
 		if (typeof route !== "string") {
 			const headers = new Headers();
 			for (const [k, v] of req.headers) if (!HOP_HEADERS.has(k)) headers.append(k, v);
-			return Promise.resolve(route(new Request(`http://${host}${req.path}`, { method: req.method, headers, signal })));
+			return route(new Request(`http://${host}${req.path}`, { method: req.method, headers, signal }));
 		}
 		const headers: [string, string][] = req.headers.filter(([k]) => FORWARD_HEADERS.includes(k));
 		return fetch(route.replace(/\/+$/, "") + req.path, { method: req.method, headers, signal });
@@ -126,12 +139,14 @@ export function fetchRoutes(inner: NetBackend | undefined, routes: Record<string
 		let guestEnded = false, closing = false, dead = false, running = false, scheduled = false;
 		let paused = false, wake: (() => void) | null = null;
 		let ctl: AbortController | null = null;
+		const prefetching = typeof route === "string";
 
 		const emit = (b: Uint8Array | string) => { if (!dead) ev.onData(typeof b === "string" ? enc.encode(b) : b); };
 		const kill = () => {
 			dead = true;
 			conns.delete(abortAll);
 			ctl?.abort();
+			for (const r of queue) r.ctl?.abort();
 			wake?.();
 		};
 		const finish = (err: Error | null) => {
@@ -160,6 +175,20 @@ export function fetchRoutes(inner: NetBackend | undefined, routes: Record<string
 			if (closing) text = "";
 		}
 
+		/** Starts a queued fetch ahead of the response being sent. */
+		function start(req: Req): void {
+			if (dead || req.status || req.ctl) return;
+			req.ctl = new AbortController();
+			req.pending = fetchFor(host, route, req, req.ctl.signal);
+			req.pending.catch(() => {}); // answer() reports it, in turn
+		}
+
+		/** The fetches of the requests after the one being answered, up to PREFETCH in all. */
+		function prefetch(): void {
+			if (!prefetching || dead) return;
+			for (let i = 0; i < Math.min(queue.length, PREFETCH - 1); i++) start(queue[i]!);
+		}
+
 		function schedule(): void {
 			if (scheduled || running) return;
 			scheduled = true;
@@ -186,10 +215,12 @@ export function fetchRoutes(inner: NetBackend | undefined, routes: Record<string
 
 		async function answer(req: Req): Promise<void> {
 			if (req.status) return simple(req, req.status);
-			const c = (ctl = new AbortController());
+			const c = (ctl = req.ctl ?? new AbortController());
 			let res: Response;
 			try {
-				res = await fetchFor(host, route, req, c.signal);
+				const pending = req.pending ?? fetchFor(host, route, req, c.signal);
+				prefetch();
+				res = await pending;
 			} catch (e) {
 				if (dead) return;
 				const msg = (e as Error)?.message ?? String(e);
@@ -245,6 +276,7 @@ export function fetchRoutes(inner: NetBackend | undefined, routes: Record<string
 				if (dead || closing) return;
 				text += latin1.decode(u8);
 				parse();
+				if (running) prefetch();
 				schedule();
 			},
 			end() {
@@ -284,7 +316,9 @@ export function fetchRoutes(inner: NetBackend | undefined, routes: Record<string
 		},
 		connect(addr, ev) {
 			const r = byIp.get(addr.host) ?? byName.get(normName(addr.host));
-			if (r) return addr.port === 80 ? serve(r.name, r.route, ev) : refused(ev, `connection refused (${r.name} serves port 80 only)`);
+			if (r && addr.port === 80) return serve(r.name, r.route, ev);
+			// Another port (https): the real host, by name, as its address here is a routed one.
+			if (r) return inner ? inner.connect({ ...addr, host: r.name }, ev) : refused(ev, `connection refused (${r.name} serves port 80 only)`);
 			return inner ? inner.connect(addr, ev) : refused(ev, "connection refused");
 		},
 		// The reserved addresses answer pings, but only next to an inner
